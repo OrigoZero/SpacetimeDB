@@ -18,6 +18,8 @@
 //!
 //! This module is internal, and may incompatibly change without warning.
 
+#[cfg(not(feature = "browser"))]
+use crate::websocket::WsTls;
 use crate::{
     __codegen::{InternalError, Reducer},
     callbacks::{
@@ -594,10 +596,10 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                         ));
                     }
                 }
-                let socket =
-                    WsConnection::connect(config.uri, &config.database_name, token.as_deref(), None, config.params)
-                        .await
-                        .map_err(ReconnectFailure::Transport)?;
+                let socket = config
+                    .connect(token.as_deref(), None)
+                    .await
+                    .map_err(ReconnectFailure::Transport)?;
                 #[cfg(not(feature = "browser"))]
                 let (_, raw_recv, send) = socket.spawn_message_loop(&runtime, extra_logging.clone());
                 #[cfg(feature = "browser")]
@@ -1236,6 +1238,9 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
     params: WsParams,
     reconnect_options: Option<AutomaticReconnectOptions>,
     token_provider: Option<Arc<dyn TokenProvider>>,
+
+    #[cfg(not(feature = "browser"))]
+    tls: WsTls,
 }
 
 /// This process's global connection ID, which will be attacked to all connections it makes.
@@ -1297,6 +1302,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             params: <_>::default(),
             reconnect_options: None,
             token_provider: None,
+            #[cfg(not(feature = "browser"))]
+            tls: <_>::default(),
         }
     }
 
@@ -1335,6 +1342,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
                 uri: self.uri.clone().expect("with_uri is required"),
                 database_name: self.database_name.clone().expect("with_database_name is required"),
                 params: self.params,
+                #[cfg(not(feature = "browser"))]
+                tls: self.tls.clone(),
             },
             options: self.reconnect_options,
             provider: self.token_provider.clone(),
@@ -1412,13 +1421,7 @@ but you must call one of them, or else the connection will never progress.
         )?;
         let connection_id_override = get_connection_id_override();
         let ws_connection = tokio::task::block_in_place(|| {
-            handle.block_on(WsConnection::connect(
-                self.uri.clone().unwrap(),
-                self.database_name.as_ref().unwrap(),
-                self.token.as_deref(),
-                connection_id_override,
-                self.params,
-            ))
+            handle.block_on(reconnect.config.connect(self.token.as_deref(), connection_id_override))
         })
         .map_err(|source| crate::Error::FailedToConnect {
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
@@ -1473,15 +1476,11 @@ but you must call one of them, or else the connection will never progress.
             self.token.clone(),
         )?;
         let connection_id_override = get_connection_id_override();
-        let ws_connection = WsConnection::connect(
-            self.uri.clone().unwrap(),
-            self.database_name.as_ref().unwrap(),
-            self.token.as_deref(),
-            connection_id_override,
-            self.params,
-        )
-        .await
-        .map_err(|source| crate::Error::FailedToConnect {
+        let ws_connection = reconnect
+            .config
+            .connect(self.token.as_deref(), connection_id_override)
+            .await
+            .map_err(|source| crate::Error::FailedToConnect {
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
         })?;
 
@@ -1585,6 +1584,19 @@ but you must call one of them, or else the connection will never progress.
     /// If this method is not called, the server chooses the default.
     pub fn with_confirmed_reads(mut self, confirmed: bool) -> Self {
         self.params.confirmed = Some(confirmed);
+        self
+    }
+
+    /// Verify the server of a `wss://` connection with `config`, rustls's client
+    /// configuration: its roots, its crypto provider and its protocol versions.
+    ///
+    /// Without this, a connection verifies the server against the roots the
+    /// enabled root feature names (`rustls-tls-native-roots`: the platform's
+    /// trust store; `rustls-tls-webpki-roots`: Mozilla's root set), or, with
+    /// neither enabled, is refused before it dials.
+    #[cfg(all(not(feature = "browser"), feature = "rustls-tls"))]
+    pub fn with_rustls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
+        self.tls.rustls_config = Some(config);
         self
     }
 
@@ -2144,11 +2156,33 @@ pub(crate) fn next_query_set_id() -> QuerySetId {
     }
 }
 
+/// What opens a connection's WebSocket, the first time and at each automatic reconnect.
 #[derive(Clone)]
 struct ConnectionConfig {
     uri: Uri,
     database_name: String,
     params: WsParams,
+    #[cfg(not(feature = "browser"))]
+    tls: WsTls,
+}
+impl ConnectionConfig {
+    /// Open a WebSocket to the database as `token`'s identity.
+    async fn connect(
+        &self,
+        token: Option<&str>,
+        connection_id: Option<ConnectionId>,
+    ) -> Result<WsConnection, crate::websocket::WsError> {
+        WsConnection::connect(
+            self.uri.clone(),
+            &self.database_name,
+            token,
+            connection_id,
+            self.params,
+            #[cfg(not(feature = "browser"))]
+            self.tls.clone(),
+        )
+        .await
+    }
 }
 struct ReconnectState {
     config: ConnectionConfig,
