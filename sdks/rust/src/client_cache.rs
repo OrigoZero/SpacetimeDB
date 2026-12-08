@@ -18,6 +18,25 @@ use std::io::Write;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+/// What each table's cache of the process holds, in bytes, by table name, as
+/// the last diff applied to it left it ([`TableCache::held_bytes`]).
+static HELD_BY_TABLE: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// What each table's cache of the process holds, in bytes, by table name: its
+/// rows' bytes and their decoded values (counted at their bytes' length), the
+/// slots holding them, and each unique index's copy of every row.
+pub fn held_by_table() -> Vec<(&'static str, u64)> {
+    HELD_BY_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+fn publish_held(table_name: &'static str, held: u64) {
+    let mut tables = HELD_BY_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match tables.iter_mut().find(|(name, _)| *name == table_name) {
+        Some(entry) => entry.1 = held,
+        None => tables.push((table_name, held)),
+    }
+}
+
 /// A local mirror of the subscribed rows of one table in the database.
 pub struct TableCache<Row> {
     /// A map of row-bytes to rows.
@@ -42,6 +61,9 @@ pub struct TableCache<Row> {
 
     /// Clone of the [`crate::db_connection::DbContextImpl::extra_logging`].
     extra_logging: Option<SharedCell<File>>,
+
+    /// What the rows hold ([`Self::held_bytes`]).
+    held: u64,
 }
 
 /// Stores an entry of the typed row value together with its ref count in the table cache.
@@ -72,7 +94,22 @@ impl<Row> TableCache<Row> {
             entries: Default::default(),
             unique_indices: Default::default(),
             extra_logging,
+            held: 0,
         }
+    }
+
+    /// What the rows hold, in bytes: each row's bytes and its decoded value
+    /// (counted at its bytes' length, which is what its strings and arrays
+    /// hold), the slot holding them, and each unique index's copy of the row.
+    pub fn held_bytes(&self) -> u64 {
+        self.held
+    }
+
+    /// What one row of `bsatn_len` bytes holds in this cache.
+    fn row_bytes(&self, bsatn_len: usize) -> u64 {
+        let entry = 2 * bsatn_len + std::mem::size_of::<Bytes>() + std::mem::size_of::<RowEntry<Row>>() + 1;
+        let per_index = std::mem::size_of::<Row>() + bsatn_len + 1;
+        (entry + self.unique_indices.len() * per_index) as u64
     }
 }
 
@@ -224,6 +261,7 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         *ref_count -= 1;
         if *ref_count == 0 {
             entry.remove();
+            self.held = self.held.saturating_sub(self.row_bytes(delete.bsatn.len()));
             deletes.insert(&delete.bsatn, &delete.row);
 
             // While one might think the host never sends us a delete-insert pair for the same row `r0`,
@@ -246,8 +284,11 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
     }
 
     fn handle_insert<'r>(&mut self, inserts: &mut RowEventMap<'r, Row>, insert: &'r WithBsatn<Row>) {
+        let row_bytes = self.row_bytes(insert.bsatn.len());
+        let held = &mut self.held;
         let entry = self.entries.entry(insert.bsatn.clone());
         let entry = entry.or_insert_with(|| {
+            *held += row_bytes;
             // First time inserting this row, so let's add an insertion event.
             inserts.insert(&insert.bsatn, &insert.row);
             RowEntry {
@@ -393,7 +434,9 @@ impl<M: SpacetimeModule> ClientCache<M> {
 
         let table = self.get_or_make_table::<Row>(table_name);
 
-        table.apply_diff(diff)
+        let applied = table.apply_diff(diff);
+        publish_held(table_name, table.held);
+        applied
     }
 }
 
@@ -632,5 +675,36 @@ where
             .downcast_ref::<Col>()
             .expect("UniqueIndexDyn::find_row with key of incorrect type");
         self.rows.get(col)
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn row(bytes: &[u8], value: u32) -> WithBsatn<u32> {
+        WithBsatn { bsatn: Bytes::copy_from_slice(bytes), row: value }
+    }
+
+    #[test]
+    fn what_a_table_holds_follows_its_rows() {
+        let mut table: TableCache<u32> = TableCache::new(None);
+        let a = row(&[1; 100], 1);
+        let b = row(&[2; 10], 2);
+        table.apply_diff(&TableUpdate { inserts: vec![a, b], deletes: Vec::new() });
+        let both = table.held_bytes();
+        assert!(both >= 2 * 110, "each row's bytes and its decoded value: {both}");
+
+        // A row inserted again is one entry with a second reference: it holds
+        // nothing more.
+        table.apply_diff(&TableUpdate { inserts: vec![row(&[2; 10], 2)], deletes: Vec::new() });
+        assert_eq!(table.held_bytes(), both);
+
+        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[1; 100], 1)] });
+        let one = table.held_bytes();
+        assert!(one < both && one >= 20, "the deleted row gives its bytes back: {one}");
+
+        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[2; 10], 2), row(&[2; 10], 2)] });
+        assert_eq!(table.held_bytes(), 0);
     }
 }

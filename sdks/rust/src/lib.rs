@@ -72,5 +72,6 @@ pub mod unstable {
     //!
     //! These may change incompatibly without a major version bump.
     pub use crate::db_connection::set_connection_id;
+    pub use crate::client_cache::held_by_table;
     pub use crate::metrics::{ClientMetrics, CLIENT_METRICS, RECEIVED_KINDS, SENT_KINDS};
 }
