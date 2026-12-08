@@ -39,7 +39,7 @@ use tokio_tungstenite_wasm::{Message as WebSocketMessage, WebSocketStream};
 use crate::compression::decompress_server_message;
 #[cfg(not(feature = "browser"))]
 use crate::db_connection::debug_log;
-use crate::metrics::CLIENT_METRICS;
+use crate::metrics::{client_message_kind, server_message_kind, TrafficMetrics};
 
 /// A binary frame from the server that did not decode into a server message.
 ///
@@ -491,14 +491,7 @@ impl WsConnection {
         outgoing_messages: mpsc::UnboundedReceiver<ws::v2::ClientMessage>,
         extra_logging: Option<Arc<Mutex<File>>>,
     ) {
-        let websocket_received = CLIENT_METRICS.websocket_received.with_label_values(&self.db_name);
-        let websocket_received_msg_size = CLIENT_METRICS
-            .websocket_received_msg_size
-            .with_label_values(&self.db_name);
-        let record_metrics = |msg_size: usize| {
-            websocket_received.inc();
-            websocket_received_msg_size.observe(msg_size as f64);
-        };
+        let traffic = TrafficMetrics::new(&self.db_name);
 
         // There is a small but plausible chance that a client's socket will not
         // be notified that the remote end has closed the connection, e.g.
@@ -552,8 +545,9 @@ impl WsConnection {
 
                     Ok(Some(WebSocketMessage::Binary(bytes))) => {
                         idle = false;
-                        record_metrics(bytes.len());
-                        match Self::decode_frame(&bytes) {
+                        let decoded = Self::decode_frame(&bytes);
+                        traffic.received(decoded.as_ref().map_or("undecodable", server_message_kind), bytes.len());
+                        match decoded {
                             Err(undecodable) => {
                                 log::error!("{undecodable}");
                                 maybe_log_error!(
@@ -574,7 +568,7 @@ impl WsConnection {
                     Ok(Some(WebSocketMessage::Ping(payload))) => {
                         log::trace!("received ping");
                         idle = false;
-                        record_metrics(payload.len());
+                        traffic.received("ping", payload.len());
                         // No need to explicitly respond with a `Pong`,
                         // as tungstenite handles this automatically.
                         // See [https://github.com/snapview/tokio-tungstenite/issues/88].
@@ -584,14 +578,14 @@ impl WsConnection {
                         log::trace!("received pong");
                         idle = false;
                         want_pong = false;
-                        record_metrics(payload.len());
+                        traffic.received("pong", payload.len());
                     },
 
                     Ok(Some(other)) => {
                         debug_log(&extra_logging, |file| writeln!(file, "Unexpeccted WebSocket message {other:?}"));
                         log::warn!("Unexpected WebSocket message {other:?}");
                         idle = false;
-                        record_metrics(other.len());
+                        traffic.received("other", other.len());
                     },
                 },
 
@@ -611,6 +605,7 @@ impl WsConnection {
                             log::warn!("Error sending ping: {e:?}");
                             break;
                         }
+                        traffic.sent("ping", 0);
                         want_pong = true;
                     }
                 },
@@ -618,12 +613,15 @@ impl WsConnection {
                 // this is stupid. we want to handle the channel close *once*, and then disable this branch
                 Some(outgoing) = async { Some(outgoing_messages.as_mut()?.next().await) } => match outgoing {
                     Some(outgoing) => {
+                        let kind = client_message_kind(&outgoing);
                         let msg = Self::encode_message(outgoing);
+                        let len = msg.len();
                         if let Err(e) = self.sock.send(msg).await {
                             debug_log(&extra_logging, |file| writeln!(file, "Error sending outgoing message: {e:?}"));
                             log::warn!("Error sending outgoing message: {e:?}");
                             break;
                         }
+                        traffic.sent(kind, len);
                     }
                     None => {
                         maybe_log_error!(&extra_logging, "Error sending close frame", SinkExt::close(&mut self.sock).await);
@@ -657,14 +655,7 @@ impl WsConnection {
         mpsc::UnboundedReceiver<RawServerMessage>,
         mpsc::UnboundedSender<ws::v2::ClientMessage>,
     ) {
-        let websocket_received = CLIENT_METRICS.websocket_received.with_label_values(&self.db_name);
-        let websocket_received_msg_size = CLIENT_METRICS
-            .websocket_received_msg_size
-            .with_label_values(&self.db_name);
-        let record_metrics = move |msg_size: usize| {
-            websocket_received.inc();
-            websocket_received_msg_size.observe(msg_size as f64);
-        };
+        let traffic = TrafficMetrics::new(&self.db_name);
 
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded::<ws::v2::ClientMessage>();
         let (incoming_tx, incoming_rx) = mpsc::unbounded::<RawServerMessage>();
@@ -685,9 +676,10 @@ impl WsConnection {
                         },
 
                         Some(Ok(WebSocketMessage::Binary(bytes))) => {
-                            record_metrics(bytes.len());
                             // parse + forward into `incoming_tx`
-                            match Self::decode_frame(&bytes) {
+                            let decoded = Self::decode_frame(&bytes);
+                            traffic.received(decoded.as_ref().map_or("undecodable", server_message_kind), bytes.len());
+                            match decoded {
                                 Ok(msg) => if let Err(_e) = incoming_tx.unbounded_send(Ok(msg)) {
                                     gloo_console::warn!("Incoming receiver dropped.");
                                     break;
@@ -718,18 +710,21 @@ impl WsConnection {
                         },
 
                         Some(Ok(other)) => {
-                            record_metrics(other.len());
+                            traffic.received("other", other.len());
                             gloo_console::warn!("Unexpected WebSocket message: ", format!("{:?}",other));
                         }
                     },
 
                     // 2) outbound messages
                     outbound = outgoing.next() => if let Some(client_msg) = outbound {
+                        let kind = client_message_kind(&client_msg);
                         let raw = Self::encode_message(client_msg);
+                        let len = raw.len();
                         if let Err(e) = ws_writer.send(raw).await {
                             gloo_console::warn!("Error sending outgoing message:", format!("{:?}",e));
                             break;
                         }
+                        traffic.sent(kind, len);
                     } else {
                         // channel closed, so we're done  sending
                         if let Err(e) = ws_writer.close().await {
