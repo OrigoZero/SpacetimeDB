@@ -30,7 +30,7 @@ use crate::{
     client_cache::{CacheMismatch, ClientCache, TableHandle},
     spacetime_module::{AbstractEventContext, AppliedDiff, DbConnection, DbUpdate, InModule, SpacetimeModule},
     subscription::{PendingUnsubscribeResult, SubscriptionHandleImpl, SubscriptionManager},
-    websocket::{WsConnection, WsParams},
+    websocket::{WsConnection, WsError, WsParams},
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -48,6 +48,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{atomic::AtomicU32, Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
 };
 #[cfg(not(feature = "browser"))]
 use tokio::{
@@ -923,6 +924,9 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
 
     additional_logging_path: Option<PathBuf>,
 
+    /// How long [`Self::build`] waits for the WebSocket connection to open.
+    connect_timeout: Option<Duration>,
+
     params: WsParams,
 
     #[cfg(not(feature = "browser"))]
@@ -984,6 +988,7 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             on_connect_error: None,
             on_disconnect: None,
             additional_logging_path: None,
+            connect_timeout: None,
             params: <_>::default(),
             #[cfg(not(feature = "browser"))]
             tls: <_>::default(),
@@ -1045,15 +1050,24 @@ but you must call one of them, or else the connection will never progress.
         let (runtime, handle) = enter_or_create_runtime()?;
 
         let connection_id_override = get_connection_id_override();
+        let connect_timeout = self.connect_timeout;
         let ws_connection = tokio::task::block_in_place(|| {
-            handle.block_on(WsConnection::connect(
-                self.uri.unwrap(),
-                self.database_name.as_ref().unwrap(),
-                self.token.as_deref(),
-                connection_id_override,
-                self.params,
-                self.tls,
-            ))
+            handle.block_on(async {
+                let connect = WsConnection::connect(
+                    self.uri.unwrap(),
+                    self.database_name.as_ref().unwrap(),
+                    self.token.as_deref(),
+                    connection_id_override,
+                    self.params,
+                    self.tls,
+                );
+                match connect_timeout {
+                    Some(after) => tokio::time::timeout(after, connect)
+                        .await
+                        .unwrap_or(Err(WsError::ConnectTimeout { after })),
+                    None => connect.await,
+                }
+            })
         })
         .map_err(|source| crate::Error::FailedToConnect {
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
@@ -1093,14 +1107,24 @@ but you must call one of them, or else the connection will never progress.
         // TODO: Make this work in browser targets by logging to the browser console.
         let extra_logging = None;
         let connection_id_override = get_connection_id_override();
-        let ws_connection = WsConnection::connect(
+        let connect = WsConnection::connect(
             self.uri.clone().unwrap(),
             self.database_name.as_ref().unwrap(),
             self.token.as_deref(),
             connection_id_override,
             self.params,
-        )
-        .await
+        );
+        let ws_connection = match self.connect_timeout {
+            Some(after) => {
+                let timer = gloo_timers::future::TimeoutFuture::new(after.as_millis().min(u32::MAX as u128) as u32);
+                pin_mut!(connect);
+                match futures::future::select(connect, timer).await {
+                    futures::future::Either::Left((connected, _)) => connected,
+                    futures::future::Either::Right(((), _)) => Err(WsError::ConnectTimeout { after }),
+                }
+            }
+            None => connect.await,
+        }
         .map_err(|source| crate::Error::FailedToConnect {
             source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
         })?;
@@ -1210,6 +1234,20 @@ but you must call one of them, or else the connection will never progress.
     #[cfg(all(not(feature = "browser"), feature = "rustls-tls"))]
     pub fn with_rustls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
         self.tls.rustls_config = Some(config);
+        self
+    }
+
+    /// Give up the connection when its WebSocket has not opened within `after`.
+    ///
+    /// The wait covers everything [`Self::build`] does before the socket is
+    /// open: the TCP and TLS handshakes, the WebSocket upgrade and, in a
+    /// browser, the exchange of the token for a WebSocket token. When `after`
+    /// passes first, the attempt is dropped, its socket closed, and
+    /// [`Self::build`] returns [`crate::Error::FailedToConnect`] naming the
+    /// wait. Without this, [`Self::build`] waits as long as the far end keeps
+    /// the attempt open.
+    pub fn with_connect_timeout(mut self, after: Duration) -> Self {
+        self.connect_timeout = Some(after);
         self
     }
 
