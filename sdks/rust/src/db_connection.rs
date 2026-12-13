@@ -29,7 +29,7 @@ use crate::{
     client_cache::{CacheMismatch, ClientCache, TableHandle},
     spacetime_module::{AbstractEventContext, AppliedDiff, DbConnection, DbUpdate, InModule, SpacetimeModule},
     subscription::{PendingUnsubscribeResult, SubscriptionHandleImpl, SubscriptionManager},
-    websocket::{WsConnection, WsParams},
+    websocket::{WsConnection, WsError, WsParams},
     AutomaticReconnectOptions, Event, NextReconnect, ReducerEvent, Status, TokenProvider,
 };
 use bytes::Bytes;
@@ -52,6 +52,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{atomic::AtomicU32, Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
 };
 #[cfg(not(feature = "browser"))]
 use tokio::{
@@ -1235,6 +1236,9 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
 
     additional_logging_path: Option<PathBuf>,
 
+    /// How long [`Self::build`] waits for the WebSocket connection to open.
+    connect_timeout: Option<Duration>,
+
     params: WsParams,
     reconnect_options: Option<AutomaticReconnectOptions>,
     token_provider: Option<Arc<dyn TokenProvider>>,
@@ -1299,6 +1303,7 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             on_connect_error: None,
             on_disconnect: None,
             additional_logging_path: None,
+            connect_timeout: None,
             params: <_>::default(),
             reconnect_options: None,
             token_provider: None,
@@ -1342,6 +1347,7 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
                 uri: self.uri.clone().expect("with_uri is required"),
                 database_name: self.database_name.clone().expect("with_database_name is required"),
                 params: self.params,
+                connect_timeout: self.connect_timeout,
                 #[cfg(not(feature = "browser"))]
                 tls: self.tls.clone(),
             },
@@ -1597,6 +1603,20 @@ but you must call one of them, or else the connection will never progress.
     #[cfg(all(not(feature = "browser"), feature = "rustls-tls"))]
     pub fn with_rustls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
         self.tls.rustls_config = Some(config);
+        self
+    }
+
+    /// Give up the connection when its WebSocket has not opened within `after`.
+    ///
+    /// The wait covers everything [`Self::build`] does before the socket is
+    /// open: the TCP and TLS handshakes, the WebSocket upgrade and, in a
+    /// browser, the exchange of the token for a WebSocket token. When `after`
+    /// passes first, the attempt is dropped, its socket closed, and
+    /// [`Self::build`] returns [`crate::Error::FailedToConnect`] naming the
+    /// wait. Without this, [`Self::build`] waits as long as the far end keeps
+    /// the attempt open.
+    pub fn with_connect_timeout(mut self, after: Duration) -> Self {
+        self.connect_timeout = Some(after);
         self
     }
 
@@ -2162,17 +2182,19 @@ struct ConnectionConfig {
     uri: Uri,
     database_name: String,
     params: WsParams,
+    connect_timeout: Option<Duration>,
     #[cfg(not(feature = "browser"))]
     tls: WsTls,
 }
 impl ConnectionConfig {
-    /// Open a WebSocket to the database as `token`'s identity.
+    /// Open a WebSocket to the database as `token`'s identity, giving up
+    /// after [`Self::connect_timeout`].
     async fn connect(
         &self,
         token: Option<&str>,
         connection_id: Option<ConnectionId>,
-    ) -> Result<WsConnection, crate::websocket::WsError> {
-        WsConnection::connect(
+    ) -> Result<WsConnection, WsError> {
+        let connect = WsConnection::connect(
             self.uri.clone(),
             &self.database_name,
             token,
@@ -2180,8 +2202,22 @@ impl ConnectionConfig {
             self.params,
             #[cfg(not(feature = "browser"))]
             self.tls.clone(),
-        )
-        .await
+        );
+        let Some(after) = self.connect_timeout else {
+            return connect.await;
+        };
+        #[cfg(not(feature = "browser"))]
+        let opened = tokio::time::timeout(after, connect).await.ok();
+        #[cfg(feature = "browser")]
+        let opened = {
+            let timer = gloo_timers::future::TimeoutFuture::new(after.as_millis().min(u32::MAX as u128) as u32);
+            pin_mut!(connect);
+            match futures::future::select(connect, timer).await {
+                futures::future::Either::Left((connected, _)) => Some(connected),
+                futures::future::Either::Right(((), _)) => None,
+            }
+        };
+        opened.unwrap_or(Err(WsError::ConnectTimeout { after }))
     }
 }
 struct ReconnectState {

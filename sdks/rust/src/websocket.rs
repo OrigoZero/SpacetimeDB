@@ -87,6 +87,9 @@ pub enum WsError {
     #[error("WebSocket closed with code {code}: {reason}")]
     Closed { code: u16, reason: String },
 
+    #[error("The WebSocket connection did not open within {after:?}")]
+    ConnectTimeout { after: std::time::Duration },
+
     #[error("Received empty raw message, but valid messages always start with a one-byte compression flag")]
     EmptyMessage,
 
