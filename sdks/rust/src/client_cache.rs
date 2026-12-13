@@ -7,7 +7,6 @@ use crate::db_connection::{debug_log, PendingMutation, SharedCell};
 use crate::spacetime_module::{InModule, SpacetimeModule, TableUpdate, WithBsatn};
 use anymap3::Map;
 use bytes::Bytes;
-use core::any::type_name;
 use core::hash::Hash;
 use futures_channel::mpsc;
 use spacetimedb_data_structures::map::{hash_map::Entry, HashCollectionExt, HashMap};
@@ -237,11 +236,15 @@ impl<Row> TableCache<Row> {
 }
 
 impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
+    /// Apply one delete. A delete of a row this table does not hold changes
+    /// nothing and is described in `mismatches`: the server held a row this
+    /// cache never received, so the cache no longer mirrors the server.
     fn handle_delete<'r>(
         &mut self,
         inserts: &mut RowEventMap<'_, Row>,
         deletes: &mut RowEventMap<'r, Row>,
         delete: &'r WithBsatn<Row>,
+        mismatches: &mut Vec<String>,
     ) {
         // Extract the entry and decrement the `ref_count`.
         // Only create a delete event if `ref_count = 0`.
@@ -254,8 +257,11 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
                 }
                 Ok(())
             });
-            // We're guaranteed to never hit this as long as we apply inserts before deletes.
-            unreachable!("a delete update should correspond to an existing row in the table cache, but the row {delete:?} was not present");
+            mismatches.push(format!(
+                "the server deleted a row the cache does not hold: {}",
+                abbreviated(&format!("{:?}", delete.row))
+            ));
+            return;
         };
         let ref_count = &mut entry.get_mut().ref_count;
         *ref_count -= 1;
@@ -307,10 +313,19 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
     /// Its `update_deletes` and `update_inserts` fields will be empty.
     /// The caller should use [`TableAppliedDiff::with_updates_by_pk`] to merge delete/insert pairs
     /// and populate the `update_*` fields.
-    fn apply_diff<'r>(&mut self, diff: &'r TableUpdate<Row>) -> TableAppliedDiff<'r, Row> {
+    ///
+    /// Each change the cache cannot apply as stated, because it does not hold
+    /// what the server held, is described in `mismatches`; the rest of the diff
+    /// is applied.
+    fn apply_diff<'r>(
+        &mut self,
+        diff: &'r TableUpdate<Row>,
+        mismatches: &mut Vec<String>,
+    ) -> TableAppliedDiff<'r, Row> {
         // Apply all inserts and collect all `ref_count: 0 -> 1` events.
-        // Inserts must be applied before deletes to avoid the panic in `handle_delete`
-        // and to avoid duplicate index insertion errors.
+        // Inserts are applied before deletes so that a delete and an insert
+        // of one row in one diff cancel out, and to avoid duplicate index
+        // insertion errors.
         let mut insert_events = <_>::default();
         for insert in &diff.inserts {
             self.handle_insert(&mut insert_events, insert);
@@ -319,18 +334,28 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         // Apply all deletes and collect all `ref_count -> 0` events.
         let mut delete_events = <_>::default();
         for delete in &diff.deletes {
-            self.handle_delete(&mut insert_events, &mut delete_events, delete);
+            self.handle_delete(&mut insert_events, &mut delete_events, delete, mismatches);
         }
 
         // Update indices.
         // We apply deletes first to make space for later insertions
         // and to avoid duplicates in any unique index.
-        for index in self.unique_indices.values_mut() {
+        for (name, index) in self.unique_indices.iter_mut() {
             for row in delete_events.values() {
-                index.remove_row(row);
+                if let Err(key) = index.remove_row(row) {
+                    mismatches.push(format!(
+                        "the server deleted a row whose `{name}` the cache's index does not hold: {}",
+                        abbreviated(&key)
+                    ));
+                }
             }
             for &row in insert_events.values() {
-                index.add_row(row.clone());
+                if let Err(key) = index.add_row(row.clone()) {
+                    mismatches.push(format!(
+                        "the server inserted a row whose `{name}` the cache already holds under another row: {}",
+                        abbreviated(&key)
+                    ));
+                }
             }
         }
 
@@ -390,8 +415,45 @@ pub struct ClientCache<M: SpacetimeModule + ?Sized> {
     /// Clone of the [`crate::db_connection::DbContextImpl::extra_logging`].
     extra_logging: Option<SharedCell<File>>,
 
+    /// What the updates applied since the last [`Self::take_mismatch`]
+    /// stated that this cache could not apply.
+    mismatch: Option<CacheMismatch>,
+
     _module: PhantomData<M>,
 }
+
+/// Changes a server update stated that the client cache could not apply as
+/// stated, because the cache does not hold what the server held: a delete of
+/// a row it lacks, or an insert under a unique key it holds under another row.
+/// The cache no longer mirrors the server's rows, so the connection ends on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheMismatch {
+    /// The first such change, with its table.
+    pub(crate) first: String,
+    /// How many changes in all.
+    pub(crate) count: usize,
+}
+
+impl std::fmt::Display for CacheMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the client cache no longer mirrors the server's rows: {}", self.first)?;
+        if self.count > 1 {
+            write!(f, " (and {} more changes it could not apply)", self.count - 1)?;
+        }
+        write!(f, "; the connection ended on it")
+    }
+}
+
+/// `text`, cut to at most [`ABBREVIATED_CHARS`] characters.
+fn abbreviated(text: &str) -> String {
+    match text.char_indices().nth(ABBREVIATED_CHARS) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// How much of a row or key a [`CacheMismatch`] quotes.
+const ABBREVIATED_CHARS: usize = 400;
 
 impl<M: SpacetimeModule> ClientCache<M> {
     pub(crate) fn new(extra_logging: Option<SharedCell<File>>) -> Self {
@@ -399,6 +461,7 @@ impl<M: SpacetimeModule> ClientCache<M> {
             tables: Map::new(),
             synthetic_delete_builders: HashMap::default(),
             extra_logging,
+            mismatch: None,
             _module: PhantomData,
         }
     }
@@ -408,6 +471,12 @@ impl<M: SpacetimeModule> ClientCache<M> {
             .iter()
             .map(|(&name, build_deletes)| build_deletes(self, name))
             .collect()
+    }
+
+    /// What the updates applied since the last call stated that this cache
+    /// could not apply, if anything.
+    pub(crate) fn take_mismatch(&mut self) -> Option<CacheMismatch> {
+        self.mismatch.take()
     }
 
     /// Get a handle on the [`TableCache`] which stores rows of type `Row` for the table `table_name`.
@@ -469,8 +538,16 @@ impl<M: SpacetimeModule> ClientCache<M> {
 
         let table = self.get_or_make_table::<Row>(table_name);
 
-        let applied = table.apply_diff(diff);
+        let mut mismatches = Vec::new();
+        let applied = table.apply_diff(diff, &mut mismatches);
         publish_held(table_name, table.held);
+        if let Some(first) = mismatches.first() {
+            let mismatch = self.mismatch.get_or_insert_with(|| CacheMismatch {
+                first: format!("in `{table_name}`, {first}"),
+                count: 0,
+            });
+            mismatch.count += mismatches.len();
+        }
         applied
     }
 }
@@ -649,15 +726,17 @@ pub trait UniqueIndexDyn: Send + Sync + 'static {
 
     /// Insert a new row into the index.
     ///
-    /// Panics if an existing row has the same value in the indexed column.
-    fn add_row(&mut self, row: Self::Row);
+    /// When an existing row has the same value in the indexed column, `row`
+    /// replaces it and the value, formatted, is the error.
+    fn add_row(&mut self, row: Self::Row) -> Result<(), String>;
     /// Delete a row from the index.
     ///
-    /// Panics if no resident row in the index has the same value in the indexed column.
+    /// When no resident row in the index has the same value in the indexed
+    /// column, nothing changes and the value, formatted, is the error.
     ///
     /// Does not check that the row removed from the index is exactly equal to `row`,
     /// only that they have matching values in the indexed column.
-    fn remove_row(&mut self, row: &Self::Row);
+    fn remove_row(&mut self, row: &Self::Row) -> Result<(), String>;
     /// Look up the row with `key` as its value in the indexed column,
     /// if such a row is resident in the client cache.
     ///
@@ -689,21 +768,19 @@ where
     Col: Any + Clone + std::hash::Hash + Eq + Send + Sync + std::fmt::Debug + 'static,
 {
     type Row = Row;
-    fn add_row(&mut self, row: Self::Row) {
+    fn add_row(&mut self, row: Self::Row) -> Result<(), String> {
         let col = (self.get_unique_col)(&row).clone();
-        if let Some(prev_row) = self.rows.insert(col, row) {
-            panic!(
-                "Duplicated entry in unique index at key {:?}, for type {}",
-                (self.get_unique_col)(&prev_row),
-                type_name::<Row>()
-            );
+        match self.rows.insert(col, row) {
+            Some(prev_row) => Err(format!("{:?}", (self.get_unique_col)(&prev_row))),
+            None => Ok(()),
         }
     }
-    fn remove_row(&mut self, row: &Self::Row) {
+    fn remove_row(&mut self, row: &Self::Row) -> Result<(), String> {
         let col = (self.get_unique_col)(row);
-        self.rows
-            .remove(col)
-            .expect("UniqueIndexDyn::remove_row for non-present row");
+        match self.rows.remove(col) {
+            Some(_) => Ok(()),
+            None => Err(format!("{col:?}")),
+        }
     }
     fn find_row<'this>(&'this self, key: &'_ dyn std::any::Any) -> Option<&'this Self::Row> {
         let col = key
@@ -726,20 +803,105 @@ mod held_tests {
         let mut table: TableCache<u32> = TableCache::new(None);
         let a = row(&[1; 100], 1);
         let b = row(&[2; 10], 2);
-        table.apply_diff(&TableUpdate { inserts: vec![a, b], deletes: Vec::new() });
+        table.apply_diff(&TableUpdate { inserts: vec![a, b], deletes: Vec::new() }, &mut Vec::new());
         let both = table.held_bytes();
         assert!(both >= 2 * 110, "each row's bytes and its decoded value: {both}");
 
         // A row inserted again is one entry with a second reference: it holds
         // nothing more.
-        table.apply_diff(&TableUpdate { inserts: vec![row(&[2; 10], 2)], deletes: Vec::new() });
+        table.apply_diff(&TableUpdate { inserts: vec![row(&[2; 10], 2)], deletes: Vec::new() }, &mut Vec::new());
         assert_eq!(table.held_bytes(), both);
 
-        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[1; 100], 1)] });
+        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[1; 100], 1)] }, &mut Vec::new());
         let one = table.held_bytes();
         assert!(one < both && one >= 20, "the deleted row gives its bytes back: {one}");
 
-        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[2; 10], 2), row(&[2; 10], 2)] });
+        let both_copies = vec![row(&[2; 10], 2), row(&[2; 10], 2)];
+        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: both_copies }, &mut Vec::new());
         assert_eq!(table.held_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::*;
+
+    fn row(bytes: &[u8], value: u32) -> WithBsatn<u32> {
+        WithBsatn { bsatn: Bytes::copy_from_slice(bytes), row: value }
+    }
+
+    fn held(table: &TableCache<u32>) -> Vec<u32> {
+        let mut rows: Vec<u32> = table.entries.values().map(|e| e.row).collect();
+        rows.sort();
+        rows
+    }
+
+    /// A delete of a row the table does not hold is described, and the rest
+    /// of the diff applies.
+    #[test]
+    fn a_delete_of_a_row_the_table_lacks_is_described_and_the_rest_applies() {
+        let mut table: TableCache<u32> = TableCache::new(None);
+        let mut mismatches = Vec::new();
+        table.apply_diff(&TableUpdate { inserts: vec![row(&[1], 1)], deletes: Vec::new() }, &mut mismatches);
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+
+        let diff = TableUpdate { inserts: vec![row(&[3], 3)], deletes: vec![row(&[2], 2)] };
+        let applied = table.apply_diff(&diff, &mut mismatches);
+
+        assert_eq!(mismatches, vec!["the server deleted a row the cache does not hold: 2".to_owned()]);
+        assert_eq!(applied.deletes().count(), 0, "a row the table lacks reads as no delete");
+        assert_eq!(applied.inserts().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(held(&table), vec![1, 3]);
+    }
+
+    /// An insert under a unique key the table holds under another row is
+    /// described, and the index then holds the inserted row.
+    #[test]
+    fn an_insert_under_a_unique_key_held_by_another_row_is_described() {
+        let mut table: TableCache<u32> = TableCache::new(None);
+        table.add_unique_constraint::<u32>("id", |row| row);
+        let mut mismatches = Vec::new();
+        table.apply_diff(&TableUpdate { inserts: vec![row(&[1, 0], 1)], deletes: Vec::new() }, &mut mismatches);
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+
+        // The row's bytes changed under the same key in a transaction this
+        // cache never received, so the update deletes bytes the cache lacks.
+        let diff = TableUpdate { inserts: vec![row(&[1, 2], 1)], deletes: vec![row(&[1, 1], 1)] };
+        table.apply_diff(&diff, &mut mismatches);
+
+        assert_eq!(
+            mismatches,
+            vec![
+                "the server deleted a row the cache does not hold: 1".to_owned(),
+                "the server inserted a row whose `id` the cache already holds under another row: 1".to_owned(),
+            ]
+        );
+        assert_eq!(table.find_by_unique_index("id", &1u32), Some(&1));
+    }
+
+    /// A delete of a row the index does not hold is described.
+    #[test]
+    fn a_delete_the_index_lacks_is_described() {
+        let mut index = UniqueIndexImpl::<u32, u32> { rows: Default::default(), get_unique_col: |row| row };
+        assert_eq!(index.add_row(4), Ok(()));
+        assert_eq!(index.remove_row(&5), Err("5".to_owned()));
+        assert_eq!(index.remove_row(&4), Ok(()));
+    }
+
+    /// The first mismatch of an update names its table, and the count covers
+    /// every one.
+    #[test]
+    fn the_cache_names_the_first_mismatch_and_counts_them_all() {
+        let mismatch = CacheMismatch {
+            first: "in `t`, the server deleted a row the cache does not hold: 2".to_owned(),
+            count: 3,
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            "the client cache no longer mirrors the server's rows: in `t`, the server deleted a row the cache does \
+             not hold: 2 (and 2 more changes it could not apply); the connection ended on it"
+        );
+        let long = "x".repeat(ABBREVIATED_CHARS + 10);
+        assert_eq!(abbreviated(&long).chars().count(), ABBREVIATED_CHARS + 3);
     }
 }
