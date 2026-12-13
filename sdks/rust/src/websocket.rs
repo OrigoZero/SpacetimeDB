@@ -107,6 +107,9 @@ pub enum WsError {
         source: Arc<TokioTungsteniteError>,
     },
 
+    #[error("The WebSocket connection did not open within {after:?}")]
+    ConnectTimeout { after: std::time::Duration },
+
     #[error("Received empty raw message, but valid messages always start with a one-byte compression flag")]
     EmptyMessage,
 
