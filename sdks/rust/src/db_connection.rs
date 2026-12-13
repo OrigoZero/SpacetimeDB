@@ -27,7 +27,7 @@ use crate::{
         CallbackId, DbCallbacks, ProcedureCallback, ProcedureCallbacks, ReducerCallback, ReducerCallbacks, RowCallback,
         UpdateCallback,
     },
-    client_cache::{ClientCache, TableHandle},
+    client_cache::{CacheMismatch, ClientCache, TableHandle},
     spacetime_module::{AbstractEventContext, AppliedDiff, DbConnection, DbUpdate, InModule, SpacetimeModule},
     subscription::{PendingUnsubscribeResult, SubscriptionHandleImpl, SubscriptionManager},
     websocket::{WsConnection, WsParams},
@@ -190,8 +190,8 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
             // apply the received diff to the client cache,
             // then invoke row callbacks.
             ParsedMessage::TransactionUpdate(update) => {
-                self.apply_update(update, |_| Event::Transaction);
-                Ok(())
+                let mismatch = self.apply_update(update, |_| Event::Transaction);
+                self.end_on_mismatch(mismatch)
             }
 
             // Successful reducer run:
@@ -215,11 +215,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                     status: Status::Committed,
                 };
 
-                self.apply_update(update, |_| Event::Reducer(reducer_event.clone()));
+                let mismatch = self.apply_update(update, |_| Event::Reducer(reducer_event.clone()));
 
                 let reducer_event_ctx = self.make_event_ctx(reducer_event);
                 callback(&reducer_event_ctx, Ok(Ok(())));
-                Ok(())
+                self.end_on_mismatch(mismatch)
             }
 
             // Failed reducer run (note that previous pattern excludes `result: Ok(Ok(_))`):
@@ -259,23 +259,23 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                 query_set_id,
                 initial_update,
             } => {
-                self.apply_update(initial_update, |inner| {
+                let mismatch = self.apply_update(initial_update, |inner| {
                     let sub_event_ctx = self.make_event_ctx(());
                     inner.subscriptions.subscription_applied(&sub_event_ctx, query_set_id);
                     Event::SubscribeApplied
                 });
-                Ok(())
+                self.end_on_mismatch(mismatch)
             }
             ParsedMessage::UnsubscribeApplied {
                 query_set_id,
                 initial_update,
             } => {
-                self.apply_update(initial_update, |inner| {
+                let mismatch = self.apply_update(initial_update, |inner| {
                     let sub_event_ctx = self.make_event_ctx(());
                     inner.subscriptions.unsubscribe_applied(&sub_event_ctx, query_set_id);
                     Event::UnsubscribeApplied
                 });
-                Ok(())
+                self.end_on_mismatch(mismatch)
             }
             ParsedMessage::SubscriptionError { query_set_id, error } => {
                 let error = crate::Error::SubscriptionError { error };
@@ -296,16 +296,21 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         }
     }
 
+    /// Apply `update` to the client cache and run the row callbacks for what
+    /// it changed. Returns what the update stated that the cache could not
+    /// apply, if anything: the rest of the update is applied and its callbacks
+    /// run, and the caller ends the connection on it with [`Self::end_on_mismatch`].
     fn apply_update(
         &self,
         update: M::DbUpdate,
         get_event: impl FnOnce(&mut DbContextImplInner<M>) -> Event<M::Reducer>,
-    ) {
+    ) -> Option<CacheMismatch> {
         // Lock the client cache in a restricted scope,
         // so that it will be unlocked when callbacks run.
-        let applied_diff = {
+        let (applied_diff, mismatch) = {
             let mut cache = self.cache.lock().unwrap();
-            update.apply_to_client_cache(&mut *cache)
+            let applied_diff = update.apply_to_client_cache(&mut *cache);
+            (applied_diff, cache.take_mismatch())
         };
         let mut inner = self.inner.lock().unwrap();
 
@@ -314,6 +319,21 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         applied_diff.invoke_row_callbacks(&row_event_ctx, &mut inner.db_callbacks);
         if let Some(callback) = &mut inner.on_transaction_applied {
             callback(&row_event_ctx);
+        }
+        mismatch
+    }
+
+    /// End the connection when an update stated what the client cache could
+    /// not apply: the cache no longer mirrors the server, and nothing later on
+    /// this connection brings it back, so `on_disconnect` receives the
+    /// mismatch as the connection's terminal error.
+    fn end_on_mismatch(&self, mismatch: Option<CacheMismatch>) -> crate::Result<()> {
+        match mismatch {
+            Some(mismatch) => {
+                self.debug_log(|out| writeln!(out, "`end_on_mismatch`: {mismatch}"));
+                Err(self.end_connection(Some(InternalError::new(mismatch.to_string()).into())))
+            }
+            None => Ok(()),
         }
     }
 
