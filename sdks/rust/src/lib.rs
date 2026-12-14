@@ -28,6 +28,8 @@ pub mod event;
 pub mod table;
 
 pub use db_connection::DbConnectionBuilder;
+#[cfg(not(feature = "browser"))]
+pub use websocket::TcpDialer;
 pub use db_context::DbContext;
 pub use error::{Error, Result};
 pub use event::{Event, ReducerEvent, Status};

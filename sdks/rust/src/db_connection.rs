@@ -20,6 +20,8 @@
 
 #[cfg(not(feature = "browser"))]
 use crate::websocket::WsTls;
+#[cfg(not(feature = "browser"))]
+use crate::websocket::TcpDialer;
 use crate::{
     __codegen::{InternalError, Reducer},
     callbacks::{
@@ -1245,6 +1247,11 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
 
     #[cfg(not(feature = "browser"))]
     tls: WsTls,
+
+    /// What opens the TCP connection a native WebSocket runs over, in place
+    /// of a direct connection to the URI's host.
+    #[cfg(not(feature = "browser"))]
+    dialer: Option<TcpDialer>,
 }
 
 /// This process's global connection ID, which will be attacked to all connections it makes.
@@ -1309,6 +1316,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             token_provider: None,
             #[cfg(not(feature = "browser"))]
             tls: <_>::default(),
+            #[cfg(not(feature = "browser"))]
+            dialer: None,
         }
     }
 
@@ -1350,6 +1359,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
                 connect_timeout: self.connect_timeout,
                 #[cfg(not(feature = "browser"))]
                 tls: self.tls.clone(),
+                #[cfg(not(feature = "browser"))]
+                dialer: self.dialer.clone(),
             },
             options: self.reconnect_options,
             provider: self.token_provider.clone(),
@@ -1603,6 +1614,21 @@ but you must call one of them, or else the connection will never progress.
     #[cfg(all(not(feature = "browser"), feature = "rustls-tls"))]
     pub fn with_rustls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
         self.tls.rustls_config = Some(config);
+        self
+    }
+
+    /// Open the TCP connection the WebSocket runs over with `dialer`, which is
+    /// handed the `ws://` or `wss://` URI and answers the stream to speak the
+    /// WebSocket on.
+    ///
+    /// Without this, a connection opens a direct TCP connection to the URI's
+    /// host. A host that reaches the internet only through a proxy supplies a
+    /// dialer that opens the proxy's tunnel to the server. A dial that fails
+    /// ends [`Self::build`] with [`crate::Error::FailedToConnect`] naming the
+    /// dial's error; [`Self::with_connect_timeout`] covers the dial too.
+    #[cfg(not(feature = "browser"))]
+    pub fn with_tcp_dialer(mut self, dialer: TcpDialer) -> Self {
+        self.dialer = Some(dialer);
         self
     }
 
@@ -2185,6 +2211,8 @@ struct ConnectionConfig {
     connect_timeout: Option<Duration>,
     #[cfg(not(feature = "browser"))]
     tls: WsTls,
+    #[cfg(not(feature = "browser"))]
+    dialer: Option<TcpDialer>,
 }
 impl ConnectionConfig {
     /// Open a WebSocket to the database as `token`'s identity, giving up
@@ -2202,6 +2230,8 @@ impl ConnectionConfig {
             self.params,
             #[cfg(not(feature = "browser"))]
             self.tls.clone(),
+            #[cfg(not(feature = "browser"))]
+            self.dialer.clone(),
         );
         let Some(after) = self.connect_timeout else {
             return connect.await;
