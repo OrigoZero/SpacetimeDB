@@ -110,6 +110,14 @@ pub enum WsError {
     #[error("The WebSocket connection did not open within {after:?}")]
     ConnectTimeout { after: std::time::Duration },
 
+    #[error("Could not open the connection to {uri}: {source}")]
+    Dial {
+        uri: Uri,
+        #[source]
+        // `Arc` is required for `Self: Clone`, as `std::io::Error: !Clone`.
+        source: Arc<std::io::Error>,
+    },
+
     #[error("Received empty raw message, but valid messages always start with a one-byte compression flag")]
     EmptyMessage,
 
@@ -159,6 +167,24 @@ pub(crate) struct WsTls {
     #[cfg(feature = "rustls-tls")]
     pub(crate) rustls_config: Option<Arc<rustls::ClientConfig>>,
 }
+
+/// Opens the TCP connection a native connection's WebSocket runs over, given
+/// the URI it connects to.
+///
+/// The URI is the whole request URI: scheme `ws` or `wss`, the host, the port
+/// only when the caller named one (the dialer supplies 80 or 443 otherwise),
+/// and the path and query of the subscribe request. The stream it answers
+/// carries the WebSocket's own bytes: the TLS handshake of a `wss://` URI,
+/// verified against the URI's host, then the upgrade. A dialer that reaches
+/// the server through a tunnel (an HTTP proxy's `CONNECT`) answers the
+/// tunnel's TCP stream once the tunnel is open; a failure, a proxy's refusal
+/// among them, is an `io::Error` naming it.
+#[cfg(not(feature = "browser"))]
+pub type TcpDialer = Arc<
+    dyn Fn(Uri) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<TcpStream>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[cfg(all(not(feature = "browser"), any(feature = "native-tls", feature = "rustls-tls")))]
 impl WsTls {
@@ -410,6 +436,7 @@ impl WsConnection {
         connection_id: Option<ConnectionId>,
         params: WsParams,
         tls: WsTls,
+        dialer: Option<TcpDialer>,
     ) -> Result<Self, WsError> {
         let req = make_request(host, db_name, token, connection_id, params)?;
 
@@ -420,15 +447,47 @@ impl WsConnection {
         // `cloud-next` cannot have message / frame size limits. That's
         // obviously a bad default for all other clients, though.
         let config = Some(WebSocketConfig::default().max_frame_size(None).max_message_size(None));
+        // Settle how the socket is secured before anything is dialed, so a
+        // connection that cannot be made opens no tunnel.
+        #[cfg(any(feature = "native-tls", feature = "rustls-tls"))]
+        let connector = tls.connector(&uri)?;
+        #[cfg(not(any(feature = "native-tls", feature = "rustls-tls")))]
+        if dialer.is_some() && uri.scheme_str() == Some("wss") {
+            // The direct connection refuses `wss://` without a TLS backend; a
+            // dialed one would otherwise send the upgrade, token included, in
+            // the clear.
+            return Err(WsError::Tungstenite {
+                uri,
+                source: Arc::new(tokio_tungstenite::tungstenite::Error::Url(
+                    tokio_tungstenite::tungstenite::error::UrlError::TlsFeatureNotEnabled,
+                )),
+            });
+        }
+        // The stream a supplied dialer opened, or `None` for the direct TCP
+        // connection tokio-tungstenite opens itself.
+        let stream = match dialer {
+            Some(dial) => Some(dial(uri.clone()).await.map_err(|source| WsError::Dial {
+                uri: uri.clone(),
+                source: Arc::new(source),
+            })?),
+            None => None,
+        };
         #[cfg(any(feature = "native-tls", feature = "rustls-tls"))]
         let connected = {
-            let connector = tls.connector(&uri)?;
-            tokio_tungstenite::connect_async_tls_with_config(req, config, false, connector).await
+            match stream {
+                Some(stream) => tokio_tungstenite::client_async_tls_with_config(req, stream, config, connector).await,
+                None => tokio_tungstenite::connect_async_tls_with_config(req, config, false, connector).await,
+            }
         };
         #[cfg(not(any(feature = "native-tls", feature = "rustls-tls")))]
         let connected = {
             let WsTls {} = tls;
-            connect_async_with_config(req, config, false).await
+            match stream {
+                Some(stream) => {
+                    tokio_tungstenite::client_async_with_config(req, MaybeTlsStream::Plain(stream), config).await
+                }
+                None => connect_async_with_config(req, config, false).await,
+            }
         };
         let (sock, _): (WebSocketStream<MaybeTlsStream<TcpStream>>, _) =
             connected.map_err(|source| WsError::Tungstenite {
@@ -740,5 +799,64 @@ impl WsConnection {
         });
 
         (incoming_rx, outgoing_tx)
+    }
+}
+
+#[cfg(all(test, not(feature = "browser")))]
+mod dialer_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    /// A server on a local port that accepts one WebSocket upgrade, answering
+    /// the subprotocol the SDK asks for.
+    async fn accept_one(listener: TcpListener) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let answer = |_: &Request, mut response: Response| {
+            response.headers_mut().insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                http::HeaderValue::from_static(ws::v2::BIN_PROTOCOL),
+            );
+            Ok(response)
+        };
+        let _socket = tokio_tungstenite::accept_hdr_async(socket, answer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_supplied_dialer_carries_the_websocket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let server = tokio::spawn(accept_one(listener));
+        let dialed = Arc::new(Mutex::new(Vec::<Uri>::new()));
+        let seen = Arc::clone(&dialed);
+        let dialer: TcpDialer = Arc::new(move |uri| {
+            seen.lock().unwrap().push(uri);
+            Box::pin(TcpStream::connect(local))
+        });
+        // `.invalid` never resolves, so the socket opening proves the dialer
+        // carried it.
+        let host: Uri = "ws://spacetime.invalid:3000".parse().unwrap();
+        let connected = WsConnection::connect(host, "db", None, None, WsParams::default(), WsTls::default(), Some(dialer)).await;
+        assert!(connected.is_ok(), "{:?}", connected.err());
+        server.await.unwrap();
+        let dialed = dialed.lock().unwrap();
+        assert_eq!(dialed.len(), 1);
+        assert_eq!(dialed[0].host(), Some("spacetime.invalid"));
+        assert_eq!(dialed[0].port_u16(), Some(3000));
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_names_the_uri_and_the_error() {
+        let dialer: TcpDialer = Arc::new(|_| {
+            Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "proxy refused the tunnel")) })
+        });
+        let host: Uri = "ws://spacetime.invalid:3000".parse().unwrap();
+        let failed = WsConnection::connect(host, "db", None, None, WsParams::default(), WsTls::default(), Some(dialer))
+            .await
+            .err()
+            .expect("a failed dial ends the connect");
+        let message = failed.to_string();
+        assert!(matches!(failed, WsError::Dial { .. }), "{message}");
+        assert!(message.contains("spacetime.invalid") && message.contains("proxy refused the tunnel"), "{message}");
     }
 }
