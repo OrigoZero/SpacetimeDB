@@ -20,6 +20,8 @@
 
 #[cfg(not(feature = "browser"))]
 use crate::websocket::WsTls;
+#[cfg(not(feature = "browser"))]
+use crate::websocket::TcpDialer;
 use crate::{
     Event, ReducerEvent, Status,
     __codegen::{InternalError, Reducer},
@@ -931,6 +933,11 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
 
     #[cfg(not(feature = "browser"))]
     tls: WsTls,
+
+    /// What opens the TCP connection a native WebSocket runs over, in place
+    /// of a direct connection to the URI's host.
+    #[cfg(not(feature = "browser"))]
+    dialer: Option<TcpDialer>,
 }
 
 /// This process's global connection ID, which will be attacked to all connections it makes.
@@ -992,6 +999,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             params: <_>::default(),
             #[cfg(not(feature = "browser"))]
             tls: <_>::default(),
+            #[cfg(not(feature = "browser"))]
+            dialer: None,
         }
     }
 
@@ -1060,6 +1069,7 @@ but you must call one of them, or else the connection will never progress.
                     connection_id_override,
                     self.params,
                     self.tls,
+                    self.dialer,
                 );
                 match connect_timeout {
                     Some(after) => tokio::time::timeout(after, connect)
@@ -1234,6 +1244,21 @@ but you must call one of them, or else the connection will never progress.
     #[cfg(all(not(feature = "browser"), feature = "rustls-tls"))]
     pub fn with_rustls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
         self.tls.rustls_config = Some(config);
+        self
+    }
+
+    /// Open the TCP connection the WebSocket runs over with `dialer`, which is
+    /// handed the `ws://` or `wss://` URI and answers the stream to speak the
+    /// WebSocket on.
+    ///
+    /// Without this, a connection opens a direct TCP connection to the URI's
+    /// host. A host that reaches the internet only through a proxy supplies a
+    /// dialer that opens the proxy's tunnel to the server. A dial that fails
+    /// ends [`Self::build`] with [`crate::Error::FailedToConnect`] naming the
+    /// dial's error; [`Self::with_connect_timeout`] covers the dial too.
+    #[cfg(not(feature = "browser"))]
+    pub fn with_tcp_dialer(mut self, dialer: TcpDialer) -> Self {
+        self.dialer = Some(dialer);
         self
     }
 
