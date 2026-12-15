@@ -384,8 +384,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         // so that it will be unlocked when callbacks run.
         let (applied_diff, mismatch) = {
             let mut cache = self.cache.lock().unwrap();
+            crate::client_cache::observe_apply(true);
             let applied_diff = update.apply_to_client_cache(&mut *cache);
-            (applied_diff, cache.take_mismatch())
+            let mismatch = cache.take_mismatch();
+            crate::client_cache::observe_apply(false);
+            (applied_diff, mismatch)
         };
         let mut inner = self.inner.lock().unwrap();
 
