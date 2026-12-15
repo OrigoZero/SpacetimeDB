@@ -570,6 +570,13 @@ impl WsConnection {
         bsatn::from_slice(bytes).map_err(|source| WsError::DeserializeMessage { source })
     }
 
+    /// Decode one binary frame into its server message, or why it did not decode.
+    fn decode_frame(bytes: &[u8]) -> Result<ws::v2::ServerMessage, WsError> {
+        crate::work_observer::observed(crate::work_observer::SdkWork::DecodingMessage, || {
+            Self::parse_response(bytes)
+        })
+    }
+
     pub(crate) fn encode_message(msg: ws::v2::ClientMessage) -> WebSocketMessage {
         WebSocketMessage::Binary(bsatn::to_vec(&msg).unwrap().into())
     }
@@ -642,7 +649,7 @@ impl WsConnection {
 
                     Ok(Some(WebSocketMessage::Binary(bytes))) => {
                         idle = false;
-                        let decoded = Self::parse_response(&bytes);
+                        let decoded = Self::decode_frame(&bytes);
                         traffic.received(decoded.as_ref().map_or("undecodable", server_message_kind), bytes.len());
                         match decoded {
                             Err(e) => {
@@ -736,7 +743,10 @@ impl WsConnection {
     ) {
         let (outgoing_send, outgoing_recv) = mpsc::unbounded();
         let (incoming_send, incoming_recv) = mpsc::unbounded();
-        let handle = runtime.spawn(self.message_loop(incoming_send, outgoing_recv, extra_logging));
+        let handle = runtime.spawn(crate::work_observer::observed_task(
+            crate::work_observer::SdkWork::Socket,
+            self.message_loop(incoming_send, outgoing_recv, extra_logging),
+        ));
         (handle, incoming_recv, outgoing_send)
     }
 
@@ -754,7 +764,7 @@ impl WsConnection {
 
         let (mut ws_writer, ws_reader) = self.sock.split();
 
-        wasm_bindgen_futures::spawn_local(async move {
+        wasm_bindgen_futures::spawn_local(crate::work_observer::observed_task(crate::work_observer::SdkWork::Socket, async move {
             let mut incoming = ws_reader.fuse();
             let mut outgoing = outgoing_rx.fuse();
 
@@ -769,7 +779,7 @@ impl WsConnection {
 
                         Some(Ok(WebSocketMessage::Binary(bytes))) => {
                             // parse + forward into `incoming_tx`
-                            let decoded = Self::parse_response(&bytes);
+                            let decoded = Self::decode_frame(&bytes);
                             traffic.received(decoded.as_ref().map_or("undecodable", server_message_kind), bytes.len());
                             match decoded {
                                 Ok(msg) => if let Err(_e) = incoming_tx.unbounded_send(Ok(msg)) {
@@ -830,7 +840,7 @@ impl WsConnection {
                     },
                 }
             }
-        });
+        }));
 
         (incoming_rx, outgoing_tx)
     }

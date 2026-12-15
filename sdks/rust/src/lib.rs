@@ -20,6 +20,7 @@ mod reconnect;
 mod spacetime_module;
 mod subscription;
 mod websocket;
+mod work_observer;
 
 pub mod credentials;
 pub mod db_context;
@@ -82,4 +83,5 @@ pub mod unstable {
     pub use crate::db_connection::set_connection_id;
     pub use crate::client_cache::{held_by_table, set_apply_observer};
     pub use crate::metrics::{ClientMetrics, CLIENT_METRICS, RECEIVED_KINDS, SENT_KINDS};
+    pub use crate::work_observer::{set_work_observer, SdkWork, WorkObserver};
 }

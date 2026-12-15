@@ -1886,7 +1886,10 @@ fn spawn_parse_loop<M: SpacetimeModule>(
     extra_logging: Option<SharedCell<File>>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedReceiver<ParsedMessage<M>>) {
     let (parsed_message_send, parsed_message_recv) = mpsc::unbounded();
-    let handle = handle.spawn(parse_loop(raw_message_recv, parsed_message_send, extra_logging));
+    let handle = handle.spawn(crate::work_observer::observed_task(
+        crate::work_observer::SdkWork::ParsingRows,
+        parse_loop(raw_message_recv, parsed_message_send, extra_logging),
+    ));
     (handle, parsed_message_recv)
 }
 
@@ -1896,7 +1899,10 @@ fn spawn_parse_loop<M: SpacetimeModule>(
     extra_logging: Option<SharedCell<File>>,
 ) -> mpsc::UnboundedReceiver<ParsedMessage<M>> {
     let (parsed_message_send, parsed_message_recv) = mpsc::unbounded();
-    wasm_bindgen_futures::spawn_local(parse_loop(raw_message_recv, parsed_message_send, extra_logging));
+    wasm_bindgen_futures::spawn_local(crate::work_observer::observed_task(
+        crate::work_observer::SdkWork::ParsingRows,
+        parse_loop(raw_message_recv, parsed_message_send, extra_logging),
+    ));
     parsed_message_recv
 }
 
