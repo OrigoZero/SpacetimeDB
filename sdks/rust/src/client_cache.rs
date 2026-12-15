@@ -17,6 +17,28 @@ use std::io::Write;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+/// Told as an update is applied to a client cache: `true` once the cache's
+/// lock is taken, `false` as it is about to be let go. A read of the cache's
+/// tables on another thread waits for that lock meanwhile, so a caller that
+/// measures its threads' waits marks the stretch with it.
+static APPLY_OBSERVER: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Have `observer` told as each update is applied to a client cache of the
+/// process, under the cache's lock: `true` once it is taken, `false` as it is
+/// about to be let go, on the thread applying the update. The first observer
+/// set stays; answers whether this one was set.
+pub fn set_apply_observer(observer: fn(bool)) -> bool {
+    APPLY_OBSERVER.set(observer).is_ok()
+}
+
+/// Tell the observer ([`set_apply_observer`]) that the applying thread holds
+/// the cache's lock (`true`) or is about to let it go (`false`).
+pub(crate) fn observe_apply(holding: bool) {
+    if let Some(observer) = APPLY_OBSERVER.get() {
+        observer(holding);
+    }
+}
+
 /// What each table's cache of the process holds, in bytes, by table name, as
 /// the last diff applied to it left it ([`TableCache::held_bytes`]).
 static HELD_BY_TABLE: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
