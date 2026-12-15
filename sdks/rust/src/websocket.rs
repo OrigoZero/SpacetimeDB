@@ -536,9 +536,11 @@ impl WsConnection {
     /// Decode one binary frame into what the message loop hands the parse loop:
     /// the server message, or the frame's length and why it did not decode.
     pub(crate) fn decode_frame(bytes: &[u8]) -> RawServerMessage {
-        Self::parse_response(bytes).map_err(|e| UndecodableServerMessage {
-            len: bytes.len(),
-            error: e.to_string(),
+        crate::work_observer::observed(crate::work_observer::SdkWork::DecodingMessage, || {
+            Self::parse_response(bytes).map_err(|e| UndecodableServerMessage {
+                len: bytes.len(),
+                error: e.to_string(),
+            })
         })
     }
 
@@ -706,7 +708,10 @@ impl WsConnection {
     ) {
         let (outgoing_send, outgoing_recv) = mpsc::unbounded();
         let (incoming_send, incoming_recv) = mpsc::unbounded();
-        let handle = runtime.spawn(self.message_loop(incoming_send, outgoing_recv, extra_logging));
+        let handle = runtime.spawn(crate::work_observer::observed_task(
+            crate::work_observer::SdkWork::Socket,
+            self.message_loop(incoming_send, outgoing_recv, extra_logging),
+        ));
         (handle, incoming_recv, outgoing_send)
     }
 
@@ -724,7 +729,7 @@ impl WsConnection {
 
         let (mut ws_writer, ws_reader) = self.sock.split();
 
-        wasm_bindgen_futures::spawn_local(async move {
+        wasm_bindgen_futures::spawn_local(crate::work_observer::observed_task(crate::work_observer::SdkWork::Socket, async move {
             let mut incoming = ws_reader.fuse();
             let mut outgoing = outgoing_rx.fuse();
 
@@ -796,7 +801,7 @@ impl WsConnection {
                     },
                 }
             }
-        });
+        }));
 
         (incoming_rx, outgoing_tx)
     }
