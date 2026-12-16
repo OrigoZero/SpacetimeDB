@@ -19,13 +19,27 @@ pub enum SdkWork {
     /// A poll of the task that parses each server message's rows into the
     /// module's row types.
     ParsingRows,
+    /// Applying one message's rows to the client cache, on the thread that
+    /// processes the connection's messages.
+    ApplyingRows,
+    /// The callbacks the caller registered on the rows of one table (inserts,
+    /// deletes and updates), run for one message on the thread that processes
+    /// the connection's messages: the table's name.
+    RowCallbacks(&'static str),
+    /// The handling of one message on the thread that processes the
+    /// connection's messages, around its [`SdkWork::ApplyingRows`] and
+    /// [`SdkWork::RowCallbacks`] stretches: the other callbacks the caller
+    /// registered (the connection made, a transaction applied, a reducer's
+    /// result, a subscription applied or refused) and the SDK's own handling.
+    Callbacks,
 }
 
 /// Functions called around each stretch of [`SdkWork`], installed with
 /// [`set_work_observer`]: `begin` on the thread doing the work just before
 /// the stretch, and `end` on the same thread once it returns, handed the value
 /// `begin` returned. A [`SdkWork::DecodingMessage`] stretch comes inside a
-/// [`SdkWork::Socket`] one.
+/// [`SdkWork::Socket`] one, and [`SdkWork::ApplyingRows`] and
+/// [`SdkWork::RowCallbacks`] stretches inside a [`SdkWork::Callbacks`] one.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkObserver {
     /// Called on the working thread just before a stretch. The value it
