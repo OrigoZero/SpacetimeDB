@@ -140,6 +140,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
     /// Process a parsed WebSocket message,
     /// applying its mutations to the client cache and invoking callbacks.
     fn process_message(&self, msg: ParsedMessage<M>) -> crate::Result<()> {
+        crate::work_observer::observed(crate::work_observer::SdkWork::Callbacks, || self.process_message_observed(msg))
+    }
+
+    /// [`Self::process_message`], inside its [`crate::work_observer::SdkWork::Callbacks`] stretch.
+    fn process_message_observed(&self, msg: ParsedMessage<M>) -> crate::Result<()> {
         self.debug_log(|out| writeln!(out, "`process_message`: {msg:?}"));
         match msg {
             // Error: route as a connection error if we never finished connecting,
@@ -313,8 +318,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         let (applied_diff, mismatch) = {
             let mut cache = self.cache.lock().unwrap();
             crate::client_cache::observe_apply(true);
-            let applied_diff = update.apply_to_client_cache(&mut *cache);
-            let mismatch = cache.take_mismatch();
+            let (applied_diff, mismatch) =
+                crate::work_observer::observed(crate::work_observer::SdkWork::ApplyingRows, || {
+                    let applied_diff = update.apply_to_client_cache(&mut *cache);
+                    (applied_diff, cache.take_mismatch())
+                });
             crate::client_cache::observe_apply(false);
             (applied_diff, mismatch)
         };
