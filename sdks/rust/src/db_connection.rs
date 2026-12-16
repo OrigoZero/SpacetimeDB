@@ -150,7 +150,9 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
     /// Process a parsed WebSocket message,
     /// applying its mutations to the client cache and invoking callbacks.
     fn process_message(&self, msg: ParsedMessage<M>) -> crate::Result<()> {
-        let result = self.process_message_inner(msg);
+        let result = crate::work_observer::observed(crate::work_observer::SdkWork::Callbacks, || {
+            self.process_message_inner(msg)
+        });
         let ended = self.inner.lock().unwrap().connection_lifecycle == ConnectionLifecycle::Ended;
         match result {
             Err(crate::Error::Disconnected) if !ended => self.connection_lost(None, false, false),
@@ -385,8 +387,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         let (applied_diff, mismatch) = {
             let mut cache = self.cache.lock().unwrap();
             crate::client_cache::observe_apply(true);
-            let applied_diff = update.apply_to_client_cache(&mut *cache);
-            let mismatch = cache.take_mismatch();
+            let (applied_diff, mismatch) =
+                crate::work_observer::observed(crate::work_observer::SdkWork::ApplyingRows, || {
+                    let applied_diff = update.apply_to_client_cache(&mut *cache);
+                    (applied_diff, cache.take_mismatch())
+                });
             crate::client_cache::observe_apply(false);
             (applied_diff, mismatch)
         };

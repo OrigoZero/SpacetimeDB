@@ -80,15 +80,17 @@ impl<M: SpacetimeModule> DbCallbacks<M> {
             return;
         }
         let table_callbacks = self.get_table_callbacks(table_name);
-        for row in applied_diff.inserts() {
-            table_callbacks.invoke_on_insert(event, row);
-        }
-        for row in applied_diff.deletes() {
-            table_callbacks.invoke_on_delete(event, row);
-        }
-        for (del, ins) in applied_diff.updates() {
-            table_callbacks.invoke_on_update(event, del, ins);
-        }
+        crate::work_observer::observed(crate::work_observer::SdkWork::RowCallbacks(table_name), || {
+            for row in applied_diff.inserts() {
+                table_callbacks.invoke_on_insert(event, row);
+            }
+            for row in applied_diff.deletes() {
+                table_callbacks.invoke_on_delete(event, row);
+            }
+            for (del, ins) in applied_diff.updates() {
+                table_callbacks.invoke_on_update(event, del, ins);
+            }
+        });
     }
 }
 
