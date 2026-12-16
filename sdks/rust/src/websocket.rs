@@ -41,6 +41,35 @@ use crate::compression::decompress_server_message;
 use crate::db_connection::debug_log;
 use crate::metrics::{client_message_kind, server_message_kind, TrafficMetrics};
 
+/// How a native connection finds out that the far end stopped answering, on
+/// the WebSocket itself: a connection that receives no frame for `quiet` sends
+/// a WebSocket ping, and pings again every `quiet` while nothing arrives; one
+/// that receives no frame at all for `deadline` after its first ping is ended,
+/// with [`WsError::Silent`] as its terminal error.
+///
+/// The server's WebSocket answers a ping with a pong as it reads the socket,
+/// apart from the messages it is processing for the connection and the
+/// transactions its database runs, so a server busy with a long call or a
+/// long transaction still answers, and only a far end that stopped reading,
+/// or a network that stopped carrying the connection, goes silent.
+#[cfg(not(feature = "browser"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    /// How long the connection receives nothing before it pings.
+    pub quiet: Duration,
+    /// How long the connection receives nothing after its first ping before
+    /// it is ended.
+    pub deadline: Duration,
+}
+
+#[cfg(not(feature = "browser"))]
+impl Default for Keepalive {
+    /// A ping after 30 s without a frame, and the end 30 s after it.
+    fn default() -> Self {
+        Self { quiet: Duration::from_secs(30), deadline: Duration::from_secs(30) }
+    }
+}
+
 #[cfg(not(feature = "browser"))]
 type TokioTungsteniteError = tokio_tungstenite::tungstenite::Error;
 #[cfg(feature = "browser")]
@@ -86,6 +115,16 @@ pub enum WsError {
 
     #[error("WebSocket closed with code {code}: {reason}")]
     Closed { code: u16, reason: String },
+
+    /// The far end sent nothing at all, not even the pong to a WebSocket ping,
+    /// for `waited` after the first ping went out ([`Keepalive`]).
+    #[cfg(not(feature = "browser"))]
+    #[error(
+        "the server sent nothing for {}s after this client pinged its WebSocket, not even the pong, \
+         so the connection ended",
+        waited.as_secs_f64().round() as u64
+    )]
+    Silent { waited: Duration },
 
     #[error("The WebSocket connection did not open within {after:?}")]
     ConnectTimeout { after: std::time::Duration },
@@ -587,40 +626,22 @@ impl WsConnection {
         incoming_messages: mpsc::UnboundedSender<Result<ws::v2::ServerMessage, WsError>>,
         outgoing_messages: mpsc::UnboundedReceiver<ws::v2::ClientMessage>,
         extra_logging: Option<Arc<Mutex<File>>>,
+        keepalive: Keepalive,
     ) {
         let traffic = TrafficMetrics::new(&self.db_name);
 
-        // There is a small but plausible chance that a client's socket will not
-        // be notified that the remote end has closed the connection, e.g.
-        // because of the remote machine being power cycled, or middleboxes
-        // misbehaving.
-        //
-        // Unless the client uses dynamic subscriptions, it will only ever try
-        // to read from the socket, and thus not notice the connection closure.
-        //
-        // For certain types of clients it is crucial to eventually time out
-        // such connections, and attempt to reconnect. We don't, however, want
-        // to flood the server with `Ping` frames unnecessarily.
-        //
-        // Instead, we:
-        //
-        // * Check every `IDLE_TIMEOUT` whether some data has arrived.
-        //
-        //   - If not, send a `Ping` frame.
-        //
-        // * Check after another `IDLE_TIMEOUT` whether data has arrived.
-        //
-        //   - If not, and we were expecting a `Pong` response, consider the
-        //     connection bad and exit the loop, thereby closing the socket.
-        //
-        // Note that the server also initiates `Ping`s, currently at `2 * IDLE_TIMEOUT`.
-        // If both ends cannot communicate, we assume the server has already
-        // timed out the client, and so don't bother sending a `Close` frame.
-        const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-        let mut idle_timeout_interval = tokio::time::interval_at(Instant::now() + IDLE_TIMEOUT, IDLE_TIMEOUT);
+        // A socket is not always told that the far end has gone: a power-cycled
+        // server, or a middlebox that drops the flow without closing it, leaves
+        // it open with nothing arriving. The loop reads the connection every
+        // `keepalive.quiet`: a stretch in which nothing arrived sends a ping,
+        // and the connection ends once nothing has arrived for
+        // `keepalive.deadline` since the first ping of the silence.
+        let mut keepalive_interval =
+            tokio::time::interval_at(Instant::now() + keepalive.quiet, keepalive.quiet);
+        keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut idle = true;
-        let mut want_pong = false;
+        let mut first_ping: Option<Instant> = None;
 
         let mut outgoing_messages = Some(outgoing_messages);
         loop {
@@ -676,7 +697,6 @@ impl WsConnection {
                     Ok(Some(WebSocketMessage::Pong(payload))) => {
                         log::trace!("received pong");
                         idle = false;
-                        want_pong = false;
                         traffic.received("pong", payload.len());
                     },
 
@@ -688,25 +708,35 @@ impl WsConnection {
                     },
                 },
 
-                _ = idle_timeout_interval.tick() => {
-                    if mem::replace(&mut idle, true) {
-                        if want_pong {
-                            // Nothing received while we were waiting for a pong.
-                            debug_log(&extra_logging, |file| writeln!(file, "Connection timed out"));
-                            log::warn!("Connection timed out");
-                            break;
-                        }
-
-                        log::trace!("sending client ping");
-                        let ping = WebSocketMessage::Ping(Bytes::new());
-                        if let Err(e) = self.sock.send(ping).await {
-                            debug_log(&extra_logging, |file| writeln!(file, "Error sending ping: {e:?}"));
-                            log::warn!("Error sending ping: {e:?}");
-                            break;
-                        }
-                        traffic.sent("ping", 0);
-                        want_pong = true;
+                _ = keepalive_interval.tick() => {
+                    if !mem::replace(&mut idle, true) {
+                        first_ping = None;
+                        continue;
                     }
+                    let now = Instant::now();
+                    if let Some(waited) = first_ping.map(|first| now.duration_since(first)) {
+                        if waited >= keepalive.deadline {
+                            let end = WsError::Silent { waited };
+                            debug_log(&extra_logging, |file| writeln!(file, "{end}"));
+                            log::warn!("{end}");
+                            maybe_log_error!(
+                                &extra_logging,
+                                "Error sending the connection's end to incoming_messages queue",
+                                incoming_messages.unbounded_send(Err(end))
+                            );
+                            break;
+                        }
+                    }
+
+                    log::trace!("sending client ping");
+                    let ping = WebSocketMessage::Ping(Bytes::new());
+                    if let Err(e) = self.sock.send(ping).await {
+                        debug_log(&extra_logging, |file| writeln!(file, "Error sending ping: {e:?}"));
+                        log::warn!("Error sending ping: {e:?}");
+                        break;
+                    }
+                    traffic.sent("ping", 0);
+                    first_ping.get_or_insert(now);
                 },
 
                 // this is stupid. we want to handle the channel close *once*, and then disable this branch
@@ -736,6 +766,7 @@ impl WsConnection {
         self,
         runtime: &runtime::Handle,
         extra_logging: Option<Arc<Mutex<File>>>,
+        keepalive: Keepalive,
     ) -> (
         JoinHandle<()>,
         mpsc::UnboundedReceiver<Result<ws::v2::ServerMessage, WsError>>,
@@ -745,7 +776,7 @@ impl WsConnection {
         let (incoming_send, incoming_recv) = mpsc::unbounded();
         let handle = runtime.spawn(crate::work_observer::observed_task(
             crate::work_observer::SdkWork::Socket,
-            self.message_loop(incoming_send, outgoing_recv, extra_logging),
+            self.message_loop(incoming_send, outgoing_recv, extra_logging, keepalive),
         ));
         (handle, incoming_recv, outgoing_send)
     }
@@ -902,5 +933,73 @@ mod dialer_tests {
         let message = failed.to_string();
         assert!(matches!(failed, WsError::Dial { .. }), "{message}");
         assert!(message.contains("spacetime.invalid") && message.contains("proxy refused the tunnel"), "{message}");
+    }
+}
+
+#[cfg(all(test, not(feature = "browser")))]
+mod keepalive_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    const KEEPALIVE: Keepalive = Keepalive { quiet: Duration::from_millis(50), deadline: Duration::from_millis(200) };
+
+    /// A connection to a local server that accepted its upgrade, and the
+    /// server's end of it.
+    async fn connected() -> (WsConnection, WebSocketStream<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host: Uri = format!("ws://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let answer = |_: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    http::header::SEC_WEBSOCKET_PROTOCOL,
+                    http::HeaderValue::from_static(ws::v2::BIN_PROTOCOL),
+                );
+                Ok(response)
+            };
+            tokio_tungstenite::accept_hdr_async(socket, answer).await.unwrap()
+        });
+        let client = WsConnection::connect(host, "db", None, None, WsParams::default(), WsTls::default(), None)
+            .await
+            .unwrap();
+        (client, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_far_end_that_stops_reading_ends_the_connection_naming_the_silence() {
+        let (client, _server_held_unread) = connected().await;
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded();
+        let (_outgoing_tx, outgoing_rx) = mpsc::unbounded();
+        let started = Instant::now();
+        let looped = tokio::spawn(client.message_loop(incoming_tx, outgoing_rx, None, KEEPALIVE));
+        let end = tokio::time::timeout(Duration::from_secs(5), incoming_rx.next())
+            .await
+            .expect("the silent connection is ended within its keepalive");
+        let waited = started.elapsed();
+        match end {
+            Some(Err(end @ WsError::Silent { .. })) => {
+                assert!(end.to_string().contains("not even the pong"), "{end}");
+            }
+            other => panic!("expected the silence as the connection's end, got {other:?}"),
+        }
+        assert!(waited >= KEEPALIVE.quiet + KEEPALIVE.deadline, "ended after {waited:?}");
+        tokio::time::timeout(Duration::from_secs(1), looped).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_far_end_that_answers_pings_and_sends_nothing_else_keeps_the_connection() {
+        let (client, mut server) = connected().await;
+        // The server reads its socket and so answers every ping, the way a
+        // server busy with a long call still does, and sends nothing else.
+        let reading = tokio::spawn(async move { while let Some(Ok(_)) = server.next().await {} });
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded();
+        let (_outgoing_tx, outgoing_rx) = mpsc::unbounded();
+        let looped = tokio::spawn(client.message_loop(incoming_tx, outgoing_rx, None, KEEPALIVE));
+        let heard = tokio::time::timeout((KEEPALIVE.quiet + KEEPALIVE.deadline) * 5, incoming_rx.next()).await;
+        assert!(heard.is_err(), "the connection ended or received a message: {heard:?}");
+        assert!(!looped.is_finished(), "the message loop ended while the server answered its pings");
+        looped.abort();
+        reading.abort();
     }
 }
