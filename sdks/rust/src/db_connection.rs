@@ -21,7 +21,7 @@
 #[cfg(not(feature = "browser"))]
 use crate::websocket::WsTls;
 #[cfg(not(feature = "browser"))]
-use crate::websocket::TcpDialer;
+use crate::websocket::{Keepalive, TcpDialer};
 use crate::{
     Event, ReducerEvent, Status,
     __codegen::{InternalError, Reducer},
@@ -949,6 +949,10 @@ pub struct DbConnectionBuilder<M: SpacetimeModule> {
     /// of a direct connection to the URI's host.
     #[cfg(not(feature = "browser"))]
     dialer: Option<TcpDialer>,
+
+    /// How a native connection finds out that the far end stopped answering.
+    #[cfg(not(feature = "browser"))]
+    keepalive: Keepalive,
 }
 
 /// This process's global connection ID, which will be attacked to all connections it makes.
@@ -1012,6 +1016,8 @@ impl<M: SpacetimeModule> DbConnectionBuilder<M> {
             tls: <_>::default(),
             #[cfg(not(feature = "browser"))]
             dialer: None,
+            #[cfg(not(feature = "browser"))]
+            keepalive: Keepalive::default(),
         }
     }
 
@@ -1095,7 +1101,7 @@ but you must call one of them, or else the connection will never progress.
         })?;
 
         let (_websocket_loop_handle, raw_msg_recv, raw_msg_send) =
-            ws_connection.spawn_message_loop(&handle, extra_logging.clone());
+            ws_connection.spawn_message_loop(&handle, extra_logging.clone(), self.keepalive);
         let (_parse_loop_handle, parsed_recv_chan) =
             spawn_parse_loop::<M>(raw_msg_recv, &handle, extra_logging.clone());
         let parsed_recv_chan = Arc::new(TokioMutex::new(parsed_recv_chan));
@@ -1284,6 +1290,21 @@ but you must call one of them, or else the connection will never progress.
     /// the attempt open.
     pub fn with_connect_timeout(mut self, after: Duration) -> Self {
         self.connect_timeout = Some(after);
+        self
+    }
+
+    /// Ping the connection's WebSocket once it has received nothing for
+    /// `quiet`, and end the connection once it has received nothing at all
+    /// for `deadline` after that first ping: `on_disconnect` then receives an
+    /// error naming the silence. A server that is only busy still answers the
+    /// ping, so this finds out a far end that stopped reading or a network
+    /// that stopped carrying the connection, and leaves a slow call alone.
+    ///
+    /// Without this, a connection pings after 30 s without a frame and ends
+    /// 30 s after that ([`Keepalive::default`]).
+    #[cfg(not(feature = "browser"))]
+    pub fn with_keepalive(mut self, quiet: Duration, deadline: Duration) -> Self {
+        self.keepalive = Keepalive { quiet, deadline };
         self
     }
 
