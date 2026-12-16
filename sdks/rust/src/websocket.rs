@@ -12,6 +12,8 @@ use http::uri::{InvalidUri, Scheme, Uri};
 use spacetimedb_client_api_messages::websocket as ws;
 use spacetimedb_lib::{bsatn, ConnectionId};
 #[cfg(not(feature = "browser"))]
+use std::collections::VecDeque;
+#[cfg(not(feature = "browser"))]
 use std::fs::File;
 #[cfg(not(feature = "browser"))]
 use std::io::Write;
@@ -622,20 +624,25 @@ impl WsConnection {
 
     #[cfg(not(feature = "browser"))]
     async fn message_loop(
-        mut self,
+        self,
         incoming_messages: mpsc::UnboundedSender<Result<ws::v2::ServerMessage, WsError>>,
         outgoing_messages: mpsc::UnboundedReceiver<ws::v2::ClientMessage>,
         extra_logging: Option<Arc<Mutex<File>>>,
         keepalive: Keepalive,
     ) {
         let traffic = TrafficMetrics::new(&self.db_name);
+        // The socket is read and written apart, so the loop reads it and keeps
+        // the keepalive while a frame waits for the far end to take it.
+        let (mut sink, mut stream) = self.sock.split();
 
         // A socket is not always told that the far end has gone: a power-cycled
         // server, or a middlebox that drops the flow without closing it, leaves
         // it open with nothing arriving. The loop reads the connection every
-        // `keepalive.quiet`: a stretch in which nothing arrived sends a ping,
+        // `keepalive.quiet`: a stretch in which nothing arrived queues a ping,
         // and the connection ends once nothing has arrived for
-        // `keepalive.deadline` since the first ping of the silence.
+        // `keepalive.deadline` since the first ping of the silence. A far end
+        // that stopped reading also leaves the frames sent to it waiting, and
+        // the ping behind them: the silence ends the connection all the same.
         let mut keepalive_interval =
             tokio::time::interval_at(Instant::now() + keepalive.quiet, keepalive.quiet);
         keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -643,10 +650,18 @@ impl WsConnection {
         let mut idle = true;
         let mut first_ping: Option<Instant> = None;
 
+        // The frames waiting for the socket to take them, oldest first, each
+        // with the kind it is counted under once taken.
+        let mut outbox: VecDeque<(WebSocketMessage, Option<&'static str>)> = VecDeque::new();
+        // Whether frames the socket took are still to be flushed onto it.
+        let mut unflushed = false;
+        // Whether the close frame is queued: the outgoing channel ended.
+        let mut closing = false;
+
         let mut outgoing_messages = Some(outgoing_messages);
         loop {
             tokio::select! {
-                incoming = self.sock.try_next() => match incoming {
+                incoming = stream.try_next() => match incoming {
                     Err(tokio_tungstenite::tungstenite::error::Error::ConnectionClosed) | Ok(None) => {
                         log::info!("Connection closed");
                         break;
@@ -728,37 +743,72 @@ impl WsConnection {
                         }
                     }
 
-                    log::trace!("sending client ping");
-                    let ping = WebSocketMessage::Ping(Bytes::new());
-                    if let Err(e) = self.sock.send(ping).await {
-                        debug_log(&extra_logging, |file| writeln!(file, "Error sending ping: {e:?}"));
-                        log::warn!("Error sending ping: {e:?}");
-                        break;
+                    // A closing connection waits for the far end's close
+                    // frame, held to the same deadline, and pings no more.
+                    if !closing {
+                        log::trace!("queueing client ping");
+                        outbox.push_back((WebSocketMessage::Ping(Bytes::new()), Some("ping")));
                     }
-                    traffic.sent("ping", 0);
                     first_ping.get_or_insert(now);
                 },
 
+                sent = Self::send_outbox(&mut sink, &mut outbox, &mut unflushed, &traffic),
+                    if !outbox.is_empty() || unflushed =>
+                {
+                    if let Err(e) = sent {
+                        debug_log(&extra_logging, |file| writeln!(file, "Error sending outgoing message: {e:?}"));
+                        log::warn!("Error sending outgoing message: {e:?}");
+                        break;
+                    }
+                },
+
                 // this is stupid. we want to handle the channel close *once*, and then disable this branch
-                Some(outgoing) = async { Some(outgoing_messages.as_mut()?.next().await) } => match outgoing {
+                Some(outgoing) = async { Some(outgoing_messages.as_mut()?.next().await) }, if outbox.is_empty() => match outgoing {
                     Some(outgoing) => {
                         let kind = client_message_kind(&outgoing);
-                        let msg = Self::encode_message(outgoing);
-                        let len = msg.len();
-                        if let Err(e) = self.sock.send(msg).await {
-                            debug_log(&extra_logging, |file| writeln!(file, "Error sending outgoing message: {e:?}"));
-                            log::warn!("Error sending outgoing message: {e:?}");
-                            break;
-                        }
-                        traffic.sent(kind, len);
+                        outbox.push_back((Self::encode_message(outgoing), Some(kind)));
                     }
                     None => {
-                        maybe_log_error!(&extra_logging, "Error sending close frame", SinkExt::close(&mut self.sock).await);
-                        break;
+                        outbox.push_back((WebSocketMessage::Close(None), None));
+                        closing = true;
+                        outgoing_messages = None;
                     }
                 },
             }
         }
+    }
+
+    /// Hand `sink` every frame in `outbox`, oldest first, and flush them onto
+    /// the socket: ready once the socket took and flushed them all, or with
+    /// the error that stopped it. Each frame is counted in `traffic` as the
+    /// socket takes it. Dropped while it waits, it leaves every frame not yet
+    /// taken in `outbox` and `unflushed` set while taken frames await a flush.
+    #[cfg(not(feature = "browser"))]
+    async fn send_outbox<S>(
+        sink: &mut S,
+        outbox: &mut VecDeque<(WebSocketMessage, Option<&'static str>)>,
+        unflushed: &mut bool,
+        traffic: &TrafficMetrics,
+    ) -> Result<(), S::Error>
+    where
+        S: futures::Sink<WebSocketMessage> + Unpin,
+    {
+        futures::future::poll_fn(|cx| {
+            while !outbox.is_empty() {
+                futures::ready!(sink.poll_ready_unpin(cx))?;
+                let (frame, kind) = outbox.pop_front().expect("the outbox holds a frame");
+                let len = frame.len();
+                sink.start_send_unpin(frame)?;
+                *unflushed = true;
+                if let Some(kind) = kind {
+                    traffic.sent(kind, len);
+                }
+            }
+            futures::ready!(sink.poll_flush_unpin(cx))?;
+            *unflushed = false;
+            std::task::Poll::Ready(Ok(()))
+        })
+        .await
     }
 
     #[cfg(not(feature = "browser"))]
@@ -985,6 +1035,72 @@ mod keepalive_tests {
         }
         assert!(waited >= KEEPALIVE.quiet + KEEPALIVE.deadline, "ended after {waited:?}");
         tokio::time::timeout(Duration::from_secs(1), looped).await.unwrap().unwrap();
+    }
+
+    /// A reducer call carrying `len` bytes of arguments.
+    fn call_of(len: usize) -> ws::v2::ClientMessage {
+        ws::v2::ClientMessage::CallReducer(ws::v2::CallReducer {
+            request_id: 0,
+            flags: ws::v2::CallReducerFlags::Default,
+            reducer: "write".into(),
+            args: Bytes::from(vec![0u8; len]),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_far_end_that_stops_reading_while_a_send_waits_on_it_ends_the_connection() {
+        let (client, _server_held_unread) = connected().await;
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded();
+        let (outgoing_tx, outgoing_rx) = mpsc::unbounded();
+        // More than the socket buffers of both ends hold, so a send waits on a
+        // far end that never takes it.
+        for _ in 0..64 {
+            outgoing_tx.unbounded_send(call_of(1 << 20)).unwrap();
+        }
+        let started = Instant::now();
+        let looped = tokio::spawn(client.message_loop(incoming_tx, outgoing_rx, None, KEEPALIVE));
+        let end = tokio::time::timeout(Duration::from_secs(5), incoming_rx.next())
+            .await
+            .expect("the silent connection is ended within its keepalive while a send waits on it");
+        let waited = started.elapsed();
+        match end {
+            Some(Err(end @ WsError::Silent { .. })) => {
+                assert!(end.to_string().contains("not even the pong"), "{end}");
+            }
+            other => panic!("expected the silence as the connection's end, got {other:?}"),
+        }
+        assert!(waited >= KEEPALIVE.quiet + KEEPALIVE.deadline, "ended after {waited:?}");
+        tokio::time::timeout(Duration::from_secs(1), looped).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_calls_reach_the_far_end_in_order_and_the_close_follows_them() {
+        let (client, mut server) = connected().await;
+        let (incoming_tx, _incoming_rx) = mpsc::unbounded();
+        let (outgoing_tx, outgoing_rx) = mpsc::unbounded();
+        let lens = [3, 1 << 20, 5];
+        for len in lens {
+            outgoing_tx.unbounded_send(call_of(len)).unwrap();
+        }
+        drop(outgoing_tx);
+        let looped = tokio::spawn(client.message_loop(incoming_tx, outgoing_rx, None, KEEPALIVE));
+        let mut sizes = Vec::new();
+        let closed = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), server.next())
+                .await
+                .expect("the far end receives the client's frames")
+                .expect("the socket is open")
+                .expect("the frame reads");
+            match frame {
+                WebSocketMessage::Binary(bytes) => sizes.push(bytes.len()),
+                WebSocketMessage::Close(_) => break true,
+                _ => {}
+            }
+        };
+        assert!(closed);
+        let expected: Vec<usize> = lens.iter().map(|&len| WsConnection::encode_message(call_of(len)).len()).collect();
+        assert_eq!(sizes, expected, "the calls arrive whole and in the order they were sent");
+        tokio::time::timeout(Duration::from_secs(5), looped).await.unwrap().unwrap();
     }
 
     #[tokio::test]
