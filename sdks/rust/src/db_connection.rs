@@ -1742,8 +1742,11 @@ async fn parse_loop<M: SpacetimeModule>(
         debug_log(&extra_logging, |file| {
             writeln!(file, "`parse_loop`: Parsed as: {parsed:?}")
         });
-        send.unbounded_send(parsed)
-            .expect("Failed to send ParsedMessage to main thread");
+        if send.unbounded_send(parsed).is_err() {
+            // The connection these messages were parsed for has been dropped,
+            // and nothing reads them any more.
+            return;
+        }
     }
 }
 
