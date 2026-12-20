@@ -1606,11 +1606,18 @@ async fn parse_loop<M: SpacetimeModule>(
         });
         let msg = match msg {
             Ok(msg) => msg,
-            // A frame that did not decode ends the connection, and its
-            // description is the error `on_disconnect` receives.
-            Err(undecodable) => {
-                send.unbounded_send(ParsedMessage::Error(InternalError::new(undecodable.to_string()).into()))
-                    .expect("Failed to send ParsedMessage to main thread");
+            // A frame that did not decode, or a socket that went silent, ends
+            // the connection, and its description is the error `on_disconnect`
+            // receives.
+            Err(end) => {
+                if send
+                    .unbounded_send(ParsedMessage::Error(InternalError::new(end.to_string()).into()))
+                    .is_err()
+                {
+                    // The connection has been dropped, and nothing reads its
+                    // messages any more.
+                    return;
+                }
                 continue;
             }
         };
