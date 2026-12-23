@@ -40,9 +40,9 @@ use spacetimedb_paths::FromPathUnchecked;
 use spacetimedb_primitives::TableId;
 use spacetimedb_sats::{bsatn, de::Deserialize, ser::Serialize};
 use spacetimedb_table::tiered::{
-    BlobError, BlobMap, BlobScan, ObjectKey, ObjectMap, ObjectStoreError, PageError, PageHash,
+    BlobError, BlobMap, CapturedBlobs, CapturedPageSet, ObjectKey, ObjectMap, ObjectStoreError, PageError, PageHash,
 };
-use spacetimedb_table::{blob_store::BlobHash, page::Page, page_pool::PagePool, table::Table};
+use spacetimedb_table::{blob_store::BlobHash, page::Page, page_pool::PagePool};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
@@ -309,8 +309,8 @@ impl TableEntry {
 /// If [UnflushedSnapshot] is dropped without calling `sync_all`, the [Drop]
 /// impl will attempt to call `sync_all` and log any errors.
 ///
-/// This two-stage snapshot creation exists in order to not introduce additional
-/// latency while the datastore is locked for snapshotting.
+/// Neither stage needs the datastore to be locked.
+/// Only making the [CapturedState] which [SnapshotRepository::create_snapshot] consumes does.
 #[must_use = "snapshots are not durable until `sync_all` is called"]
 pub struct UnflushedSnapshot {
     inner: Option<UnflushedSnapshotInner>,
@@ -567,11 +567,10 @@ impl WritableSnapshot {
         }
     }
 
-    fn write_objects<'db, 'a>(
+    fn write_objects(
         &mut self,
         parent: Option<&ParentRepo>,
-        tables: impl Iterator<Item = &'db mut Table>,
-        blobs: BlobScan<'a>,
+        state: CapturedState,
         counter: &mut CountCreated,
     ) -> Result<(), SnapshotError> {
         match &mut self.inner {
@@ -581,11 +580,10 @@ impl WritableSnapshot {
                     ParentRepo::V0(v0) => Some(v0),
                     ParentRepo::V1(_) => None,
                 }),
-                tables,
-                blobs,
+                state,
                 counter,
             ),
-            RepoAndManifest::V1 { manifest, repo } => manifest.write_objects(repo, parent, tables, blobs, counter),
+            RepoAndManifest::V1 { manifest, repo } => manifest.write_objects(repo, parent, state, counter),
         }
     }
 
@@ -942,9 +940,10 @@ impl SnapshotRepository {
         self.replica_id
     }
 
-    /// Capture a snapshot of the state of the database at `tx_offset`,
-    /// where `tables` is the committed state of all the tables in the database,
-    /// and `blobs` is the committed state's blob store.
+    /// Write a snapshot of the state of the database at `tx_offset`,
+    /// where `state` is the committed state captured right after that transaction was applied.
+    ///
+    /// The database may be written to while this method runs.
     ///
     /// The returned [UnflushedSnapshot] is **not** durable -- call
     /// [UnflushedSnapshot::sync_all] to finalize it (see the struct docs for
@@ -953,10 +952,9 @@ impl SnapshotRepository {
     /// Also note that the snapshot remains locked for as long as [UnflushedSnapshot]
     /// is alive. It will not appear in [Self::all_snapshots] nor can it be
     /// modified by methods in [SnapshotRepository].
-    pub fn create_snapshot<'db, 'b>(
+    pub fn create_snapshot(
         &self,
-        tables: impl Iterator<Item = &'db mut Table>,
-        blobs: BlobScan<'b>,
+        state: CapturedState,
         tx_offset: TxOffset,
     ) -> Result<UnflushedSnapshot, SnapshotError> {
         // Invalidate equal to or newer than `tx_offset`.
@@ -992,7 +990,7 @@ impl SnapshotRepository {
             .ok()
             .flatten()
             .and_then(|parent| parent.can_hardlink_to(&object_repo).then_some(parent));
-        object_repo.write_objects(parent.as_ref(), tables, blobs, &mut counter)?;
+        object_repo.write_objects(parent.as_ref(), state, &mut counter)?;
 
         log::info!(
             "[{}] SNAPSHOT {:0>20}: Hardlinked {} objects and wrote {} objects",
@@ -1481,6 +1479,17 @@ impl SnapshotRepository {
     }
 }
 
+/// The committed state of a database as it was at one moment, for a [`SnapshotRepo`] to write out.
+///
+/// Shares its memory with the live database.
+/// The database can be read and written to while this exists, and those writes do not show up here.
+pub struct CapturedState {
+    /// The pages of each table which snapshots include.
+    pub tables: Vec<(TableId, CapturedPageSet)>,
+    /// All large blobs.
+    pub blobs: CapturedBlobs,
+}
+
 /// Snapshot storage backend.
 pub trait SnapshotRepo: Send + Sync {
     type Pending: PendingSnapshot;
@@ -1488,13 +1497,10 @@ pub trait SnapshotRepo: Send + Sync {
     /// Return the database identity associated with this snapshot backend.
     fn database_identity(&self) -> Identity;
 
-    /// Start creating a snapshot at `tx_offset` from the provided tables and blob store.
-    fn create_snapshot<'a, 'b>(
-        &self,
-        tables: &mut dyn Iterator<Item = &'a mut Table>,
-        blobs: BlobScan<'b>,
-        tx_offset: TxOffset,
-    ) -> Result<Self::Pending, SnapshotError>;
+    /// Start creating a snapshot at `tx_offset` from the provided `state`.
+    ///
+    /// Must drop `state` before returning.
+    fn create_snapshot(&self, state: CapturedState, tx_offset: TxOffset) -> Result<Self::Pending, SnapshotError>;
 
     /// Reconstruct the snapshot at `tx_offset` using the supplied page pool.
     fn read_snapshot(&self, tx_offset: TxOffset, page_pool: &PagePool) -> Result<ReconstructedSnapshot, SnapshotError>;
@@ -1530,15 +1536,8 @@ impl SnapshotRepo for SnapshotRepository {
         SnapshotRepository::database_identity(self)
     }
 
-    fn create_snapshot<'a, 'b>(
-        &self,
-        tables: &mut dyn Iterator<Item = &'a mut Table>,
-        blobs: BlobScan<'b>,
-        tx_offset: TxOffset,
-    ) -> Result<Self::Pending, SnapshotError> {
-        Ok(Box::new(SnapshotRepository::create_snapshot(
-            self, tables, blobs, tx_offset,
-        )?))
+    fn create_snapshot(&self, state: CapturedState, tx_offset: TxOffset) -> Result<Self::Pending, SnapshotError> {
+        Ok(Box::new(SnapshotRepository::create_snapshot(self, state, tx_offset)?))
     }
 
     fn read_snapshot(&self, tx_offset: TxOffset, page_pool: &PagePool) -> Result<ReconstructedSnapshot, SnapshotError> {

@@ -17,14 +17,14 @@ mod storage;
 
 pub(crate) use self::{blob_set::DiskPinnedBlobHandle, page_set::DiskPinnedPageHandle};
 pub use self::{
-    blob_set::{BlobHandle, BlobMap, BlobReadSet, BlobScan, BlobSet, ScannedBlob},
+    blob_set::{BlobHandle, BlobMap, BlobReadSet, BlobSet, CapturedBlobs, ScannedBlob},
     budget::{BudgetExceeded, BudgetPermit, ByteBudget, ByteBudgetConfig, ByteBudgetUsage},
     error::{BlobError, EvictionError, ObjectStoreError, PageError, TrimError},
     map::{ObjectKey, ObjectMap, PageHash},
     mem::ResidentObjects,
     page_manager::{PageHandle, PageManager, ReservedPage},
     page_ref::{PageBorrow, PageRead, PageRef},
-    page_set::{PageSet, PreparedCommit},
+    page_set::{CapturedPageContent, CapturedPageSet, PageSet, PreparedCommit},
     storage::{
         BackingStore, LocalBackingStore, LocalStorage, MemoryObjectStore, Object, ObjectBytes, ObjectMetadata,
         ObjectStore, RemoteBackingStore, RemoteStorage, RemoveObject, TieredStorage,

@@ -936,7 +936,7 @@ mod tests {
         for val in 0..64 {
             insert_u64(&mut page, val);
         }
-        let page_hash = PageHash::from(&mut *page);
+        let page_hash = PageHash::from(&*page);
         let page_blob = bsatn::to_vec(&page).unwrap();
 
         let sf = SnapshotFetcher::create(
@@ -963,7 +963,7 @@ mod tests {
         for val in 0..64 {
             insert_u64(&mut page, val);
         }
-        let page_hash = PageHash::from(&mut *page);
+        let page_hash = PageHash::from(&*page);
         let page_blob = bsatn::to_vec(&page).unwrap();
         let mut page_zstd = Vec::new();
         compress(&mut page_blob.as_slice(), &mut page_zstd).await;

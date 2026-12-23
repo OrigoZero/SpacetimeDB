@@ -4,9 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use parking_lot::{
-    ArcMutexGuard, ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, MutexGuard, RawMutex, RawRwLock, RwLockWriteGuard,
-};
+use parking_lot::{ArcMutexGuard, ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, MutexGuard, RawMutex, RawRwLock};
 use spacetimedb_data_structures::object_pool::{Pool, PooledObject};
 use spacetimedb_lib::bsatn;
 use spacetimedb_memory_usage::MemoryUsage;
@@ -367,9 +365,8 @@ impl PageHandle {
     }
 
     pub fn serialize_for_storage(&self) -> (PageHash, Vec<u8>) {
-        let mut guard = self.frame.write_ref();
-        let hash = PageHash::from(&mut **guard);
-        let guard = RwLockWriteGuard::downgrade(guard);
+        let guard = self.frame.read();
+        let hash = PageHash::from(&**guard);
         let bytes = bsatn::to_vec(&**guard).unwrap();
 
         (hash, bytes)

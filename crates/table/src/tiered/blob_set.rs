@@ -9,10 +9,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use spacetimedb_data_structures::{
-    map::{hash_map, IntMap},
-    small_map::SmallHashMap,
-};
+use spacetimedb_data_structures::{map::IntMap, small_map::SmallHashMap};
 use spacetimedb_memory_usage::MemoryUsage;
 use spacetimedb_sats::layout::RowTypeLayout;
 
@@ -31,8 +28,10 @@ use crate::{
     var_len::VarLenMembers,
 };
 
+mod entries;
 mod scan;
-pub use scan::{BlobScan, ScannedBlob};
+use entries::BlobEntries;
+pub use scan::{CapturedBlobs, ScannedBlob};
 
 /// A blob set contains the content-addressed blobs, shared across all tables in
 /// a database.
@@ -56,7 +55,7 @@ impl Deref for BlobSet {
 pub struct BlobSetInner {
     resident: Arc<mem::ResidentObjects>,
     storage: Arc<TieredStorage>,
-    entries: RwLock<IntMap<BlobHashWrapper, BlobEntry>>,
+    entries: RwLock<BlobEntries>,
     /// The sum of [resident_blob_bytes] over the resident entries.
     ///
     /// Every commit reads this total, so it is maintained where an entry's
@@ -115,7 +114,7 @@ impl BlobSet {
         Self::from_inner(BlobSetInner {
             resident,
             storage,
-            entries: RwLock::new(entries),
+            entries: RwLock::new(entries.into()),
             resident_bytes: AtomicU64::new(resident_bytes),
             evictable: <_>::default(),
         })
@@ -224,21 +223,24 @@ impl BlobSet {
         // lock.
         let reservation = self.reserve(hash, bytes, memory_limit_exempt)?;
         let mut entries = self.entries.write();
-        match entries.entry(hash) {
-            hash_map::Entry::Vacant(entry) => {
+        match entries.get_mut(&hash) {
+            None => {
                 let frame = self.resident.redeem_blob(reservation);
                 let handle = BlobHandle { frame };
-                entry.insert(BlobEntry::Resident {
-                    uses: uses.get(),
-                    pins,
-                    blob: handle.clone(),
-                    backing: None,
-                    disk_pins: DiskRetention::is_required(eviction_policy).into(),
-                });
+                entries.insert(
+                    hash,
+                    BlobEntry::Resident {
+                        uses: uses.get(),
+                        pins,
+                        blob: handle.clone(),
+                        backing: None,
+                        disk_pins: DiskRetention::is_required(eviction_policy).into(),
+                    },
+                );
                 self.resident_bytes_add(&handle);
                 Ok(handle)
             }
-            hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+            Some(entry) => match entry {
                 // Entry became resident while we didn't hold the entries lock.
                 // Drop the reservation and update the entry's refcount.
                 BlobEntry::Resident {
@@ -276,13 +278,13 @@ impl BlobSet {
                         backing.pin();
                     }
 
-                    entry.insert(BlobEntry::Resident {
+                    *entry = BlobEntry::Resident {
                         uses: new_uses,
                         blob: handle.clone(),
                         pins,
                         backing: Some(backing),
                         disk_pins,
-                    });
+                    };
                     self.resident_bytes_add(&handle);
 
                     Ok(handle)
@@ -298,12 +300,12 @@ impl BlobSet {
     /// Returns [BlobError::MissingBlob] if no such blob is in this blob set's
     /// entry catalog.
     pub fn clone_ref(&mut self, hash: BlobHashWrapper) -> Result<(), BlobError> {
-        match self.entries.write().entry(hash) {
-            hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().inc_uses();
+        match self.entries.write().get_mut(&hash) {
+            Some(entry) => {
+                entry.inc_uses();
                 Ok(())
             }
-            hash_map::Entry::Vacant(_) => Err(BlobError::MissingBlob(Box::new(hash.into()))),
+            None => Err(BlobError::MissingBlob(Box::new(hash.into()))),
         }
     }
 
@@ -323,25 +325,21 @@ impl BlobSet {
     /// On success returns the size in bytes of the blob.
     pub fn free_ref(&self, hash: BlobHashWrapper, eviction_policy: EvictionPolicy) -> Result<u64, BlobError> {
         let mut entries = self.entries.write();
-        match entries.entry(hash) {
-            hash_map::Entry::Vacant(_) => Err(BlobError::MissingBlob(Box::new(hash.into()))),
-            hash_map::Entry::Occupied(mut entry) => {
-                {
-                    let blob_entry = entry.get_mut();
-                    blob_entry.dec_uses();
-                    match eviction_policy {
-                        EvictionPolicy::Never => blob_entry.unpin_mem(),
-                        EvictionPolicy::Memory => blob_entry.unpin_disk(),
-                        EvictionPolicy::Disk => {}
-                    }
+        match entries.get_mut(&hash) {
+            None => Err(BlobError::MissingBlob(Box::new(hash.into()))),
+            Some(blob_entry) => {
+                blob_entry.dec_uses();
+                match eviction_policy {
+                    EvictionPolicy::Never => blob_entry.unpin_mem(),
+                    EvictionPolicy::Memory => blob_entry.unpin_disk(),
+                    EvictionPolicy::Disk => {}
                 }
-                let blob_entry = entry.get();
                 let size = blob_entry.size();
                 if blob_entry.uses() == 0 {
                     if let BlobEntry::Resident { blob, .. } = blob_entry {
                         self.resident_bytes_subtract(blob);
                     }
-                    entry.remove();
+                    entries.remove(&hash);
                 }
 
                 Ok(size)
@@ -563,8 +561,27 @@ impl BlobSet {
         Ok(())
     }
 
-    pub fn scan(&self) -> BlobScan<'_> {
-        BlobScan::new(&self.storage, self.entries.read())
+    /// Capture all blobs of this set as they are now, for a snapshot of them to
+    /// be written while the set is in use.
+    ///
+    /// The blobs are shared with the returned [CapturedBlobs], and so is the
+    /// catalog of them. This takes constant time, provided that an earlier
+    /// capture was dropped and [Self::release_captured] was called after that.
+    ///
+    /// A blob that is removed from this set while the capture exists stays in
+    /// memory until the capture is dropped, and none of the captured blobs is
+    /// evicted until then.
+    pub fn capture(&self) -> CapturedBlobs {
+        CapturedBlobs::new(self.entries.write().capture(), self.storage.clone())
+    }
+
+    /// Take back the catalog shared by [Self::capture] if the [CapturedBlobs]
+    /// was dropped, merging the changes made in the meantime.
+    ///
+    /// Takes time linear in the number of blobs inserted, removed, or
+    /// referenced more or less often since the capture.
+    pub fn release_captured(&self) {
+        self.entries.write().release_captured();
     }
 
     /// The size + hash bytes of each resident blob in the set, summed.
@@ -604,7 +621,7 @@ impl BlobSet {
     }
 
     pub(crate) fn keys(&self) -> Vec<BlobHashWrapper> {
-        self.entries.read().keys().copied().collect()
+        self.entries.read().iter().map(|(hash, _)| *hash).collect()
     }
 
     /// Recounts what [Self::resident_bytes_used_by_blobs] tracks.
@@ -612,8 +629,8 @@ impl BlobSet {
     fn resident_bytes_recount(&self) -> u64 {
         self.entries
             .read()
-            .values()
-            .filter_map(|entry| match entry {
+            .iter()
+            .filter_map(|(_, entry)| match entry {
                 BlobEntry::Resident { blob, .. } => Some(resident_blob_bytes(blob)),
                 BlobEntry::NonResident { .. } => None,
             })
@@ -644,7 +661,7 @@ pub(crate) struct DiskPinnedBlobHandle {
     backing: Option<DiskObject>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum BlobEntry {
     Resident {
         uses: usize,

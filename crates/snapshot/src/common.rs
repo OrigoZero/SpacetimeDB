@@ -23,8 +23,7 @@ use spacetimedb_table::{
     blob_store::BlobHash,
     page::Page,
     page_pool::PagePool,
-    table::Table,
-    tiered::{BlobMap, BlobScan},
+    tiered::{BlobMap, CapturedBlobs, CapturedPageContent, CapturedPageSet},
 };
 use tempfile::NamedTempFile;
 
@@ -244,19 +243,20 @@ fn reconstruct_one_table_pages(
         .collect()
 }
 
-pub(crate) fn write_blobs<'a>(
+/// Write all `blobs` to `repo`, and return an entry for each of them.
+pub(crate) fn write_blobs(
     repo: &DirTrie,
     parent: Option<&DirTrie>,
-    mut on_write: impl FnMut(BlobEntry),
     counter: &mut CountCreated,
-    blobs: BlobScan<'a>,
-) -> Result<(), SnapshotError> {
+    blobs: CapturedBlobs,
+) -> Result<Vec<BlobEntry>, SnapshotError> {
     let io_error = |hash, cause| SnapshotError::WriteObject {
         ty: ObjectType::Blob(hash),
         dest_repo: repo.root().to_path_buf(),
         source_repo: parent.map(|src| src.root().to_path_buf()),
         cause,
     };
+    let mut entries = Vec::with_capacity(blobs.len());
     for blob in blobs.iter() {
         repo.hardlink_or_write(
             parent,
@@ -265,58 +265,67 @@ pub(crate) fn write_blobs<'a>(
             counter,
         )
         .map_err(|e| io_error(blob.hash, e))?;
-        on_write(BlobEntry {
+        entries.push(BlobEntry {
             hash: blob.hash,
             uses: blob.uses.get() as u32,
         });
     }
 
-    Ok(())
+    Ok(entries)
 }
 
-pub(crate) fn write_tables<'a>(
+/// Write all pages of `tables` to `repo`, and return an entry for each table, in the order of `tables`.
+///
+/// The live database copies a page before writing to it for as long as `tables` holds that page.
+/// Therefore each page is dropped as soon as it is on disk,
+/// and the pages most likely to be written to again go first.
+pub(crate) fn write_tables(
     repo: &DirTrie,
     parent: Option<&DirTrie>,
-    mut on_write: impl FnMut(TableEntry),
     counter: &mut CountCreated,
-    tables: impl Iterator<Item = &'a mut Table>,
-) -> Result<(), SnapshotError> {
-    for table in tables {
-        let mut pages = Vec::new();
-        for page in table.iter_pages_with_hashes() {
-            let hash = match page? {
-                None => ZERO_HASH_DENOTING_ABSENT_PAGE,
-                Some((hash, page)) => {
-                    let page = page.read();
-                    debug_assert!(page.unmodified_hash().copied() == Some(hash));
+    tables: Vec<(TableId, CapturedPageSet)>,
+) -> Result<Vec<TableEntry>, SnapshotError> {
+    let mut write_page = |page: CapturedPageContent| {
+        let hash = blake3::Hash::from(page.content_hash());
+        repo.hardlink_or_write(
+            parent,
+            hash.as_bytes(),
+            || page.to_bytes().map_err(io::Error::other),
+            counter,
+        )
+        .map_err(|cause| SnapshotError::WriteObject {
+            ty: ObjectType::Page(hash),
+            dest_repo: repo.root().to_path_buf(),
+            source_repo: parent.map(|src| src.root().to_path_buf()),
+            cause,
+        })?;
+        Ok::<_, SnapshotError>(hash)
+    };
 
-                    repo.hardlink_or_write(
-                        parent,
-                        hash.as_bytes(),
-                        || bsatn::to_vec(&*page).map_err(io::Error::other),
-                        counter,
-                    )
-                    .map_err(|cause| SnapshotError::WriteObject {
-                        ty: ObjectType::Page(hash),
-                        dest_repo: repo.root().to_path_buf(),
-                        source_repo: parent.map(|src| src.root().to_path_buf()),
-                        cause,
-                    })?;
+    let mut entries = Vec::with_capacity(tables.len());
+    let mut later = Vec::with_capacity(tables.iter().map(|(_, pages)| pages.len()).sum());
 
-                    hash
+    for (entry_idx, (table_id, table_pages)) in tables.into_iter().enumerate() {
+        let mut pages = Vec::with_capacity(table_pages.len());
+        for (page_idx, page) in table_pages.into_pages().enumerate() {
+            pages.push(match page {
+                Some(page) if page.is_likely_written_soon() => write_page(page)?,
+                Some(page) => {
+                    later.push((entry_idx, page_idx, page));
+                    // Filled in below.
+                    ZERO_HASH_DENOTING_ABSENT_PAGE
                 }
-            };
-
-            pages.push(hash);
+                None => ZERO_HASH_DENOTING_ABSENT_PAGE,
+            });
         }
-
-        on_write(TableEntry {
-            table_id: table.schema.table_id,
-            pages,
-        });
+        entries.push(TableEntry { table_id, pages });
     }
 
-    Ok(())
+    for (entry_idx, page_idx, page) in later {
+        entries[entry_idx].pages[page_idx] = write_page(page)?;
+    }
+
+    Ok(entries)
 }
 
 pub(crate) fn write_snapshot_file(

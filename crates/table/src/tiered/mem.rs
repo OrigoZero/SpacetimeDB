@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock, RwLockWriteGuard};
+use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
 use spacetimedb_data_structures::map::{hash_map, IntMap, ValidAsIdentityHash};
 use spacetimedb_memory_usage::MemoryUsage;
 
@@ -116,10 +116,6 @@ impl PageFrame {
 
     pub fn write(&self) -> ArcRwLockWriteGuard<RawRwLock, PooledPage> {
         RwLock::write_arc(&self.page)
-    }
-
-    pub fn write_ref(&self) -> RwLockWriteGuard<'_, PooledPage> {
-        self.page.write()
     }
 
     fn access(&self) -> AccessSnapshot {

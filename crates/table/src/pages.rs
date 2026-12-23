@@ -7,11 +7,11 @@ use super::page::Page;
 use super::page_pool::PagePool;
 use super::table::BlobNumBytes;
 use super::var_len::VarLenMembers;
-use core::ops::Deref;
+use core::mem;
 use spacetimedb_sats::layout::Size;
 use spacetimedb_sats::memory_usage::MemoryUsage;
 use std::collections::BTreeSet;
-use std::ops::DerefMut;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -22,13 +22,177 @@ pub enum Error {
     Page(#[from] super::page::Error),
 }
 
+/// A page of a [`Pages`], possibly shared with a [`CapturedPages`].
+///
+/// The page is behind the same number of pointers as in a `Vec<Box<Page>>`
+/// for as long as no capture shares it.
+#[derive(Debug)]
+struct PageSlot {
+    page: SlotPage,
+    /// Has the page been borrowed mutably since it was last captured or restored from a snapshot?
+    written: bool,
+}
+
+/// A page that a capture and its slot share.
+///
+/// The box keeps the reference count out of the page's own memory,
+/// so capturing a page neither moves nor touches it.
+#[allow(clippy::redundant_allocation)]
+type SharedPage = Arc<Box<Page>>;
+
+#[derive(Debug)]
+enum SlotPage {
+    /// The page belongs to the [`Pages`] alone.
+    Owned(Box<Page>),
+    /// The page was handed to a [`CapturedPages`], which may still hold it.
+    ///
+    /// The reference count lives outside of the [`Page`],
+    /// so capturing a page does not touch the page's own memory,
+    /// which may be cold or even swapped out.
+    Captured(SharedPage),
+}
+
+impl PageSlot {
+    /// Returns a slot holding a `page` the last snapshot does not have.
+    fn new_written(page: Box<Page>) -> Self {
+        Self {
+            page: SlotPage::Owned(page),
+            written: true,
+        }
+    }
+
+    /// Returns a slot holding a `page` that was just read from a snapshot.
+    fn new_restored(page: Box<Page>) -> Self {
+        Self {
+            page: SlotPage::Owned(page),
+            written: false,
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> &Page {
+        match &self.page {
+            SlotPage::Owned(page) => page,
+            SlotPage::Captured(page) => page,
+        }
+    }
+
+    /// Returns the page for mutation, first replacing it by a copy if a capture still holds it.
+    #[inline]
+    fn get_mut(&mut self) -> &mut Page {
+        self.written = true;
+        if let SlotPage::Captured(page) = &mut self.page {
+            Self::unshare(page);
+        }
+        match &mut self.page {
+            SlotPage::Owned(page) => page,
+            SlotPage::Captured(page) => Arc::get_mut(page).expect("`unshare` left the page with a single owner"),
+        }
+    }
+
+    #[cold]
+    fn unshare(page: &mut SharedPage) {
+        if Arc::get_mut(page).is_none() {
+            *page = Arc::new(page.boxed_copy());
+        }
+    }
+
+    /// Shares the page with a capture.
+    fn capture(self) -> (Self, CapturedPage) {
+        let page = match self.page {
+            SlotPage::Owned(page) => Arc::new(page),
+            SlotPage::Captured(page) => page,
+        };
+        let captured = CapturedPage {
+            page: page.clone(),
+            written: self.written,
+        };
+        let slot = Self {
+            page: SlotPage::Captured(page),
+            written: false,
+        };
+        (slot, captured)
+    }
+
+    /// Takes the page back from a capture that no longer holds it.
+    fn release(self) -> Self {
+        let page = match self.page {
+            SlotPage::Captured(page) => Arc::try_unwrap(page).map_or_else(SlotPage::Captured, SlotPage::Owned),
+            owned => owned,
+        };
+        Self { page, ..self }
+    }
+
+    /// Returns the page, or `None` if a capture still holds it.
+    fn into_page(self) -> Option<Box<Page>> {
+        match self.page {
+            SlotPage::Owned(page) => Some(page),
+            SlotPage::Captured(page) => Arc::into_inner(page),
+        }
+    }
+
+    /// Returns the page, or a copy of it if a capture still holds it.
+    fn into_page_or_copy(self) -> Box<Page> {
+        match self.page {
+            SlotPage::Owned(page) => page,
+            SlotPage::Captured(page) => Arc::try_unwrap(page).unwrap_or_else(|page| page.boxed_copy()),
+        }
+    }
+}
+
+impl PartialEq for PageSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for PageSlot {}
+
+impl MemoryUsage for PageSlot {
+    fn heap_usage(&self) -> usize {
+        size_of::<Page>() + self.get().heap_usage()
+    }
+}
+
+/// The pages of a [`Pages`] as they were when [`Pages::capture`] was called.
+///
+/// The pages are shared with the [`Pages`] they came from.
+/// A page the live side writes to while it is held here is copied first, by the writer.
+/// Dropping a [`CapturedPage`] lets the live side write to that page in place again.
+///
+/// Like in the [`Pages`], a `None` is a page that has been freed.
+pub(crate) type CapturedPages = Vec<Option<CapturedPage>>;
+
+/// A single page of a [`CapturedPages`].
+pub(crate) struct CapturedPage {
+    page: SharedPage,
+    written: bool,
+}
+
+impl CapturedPage {
+    /// Was the page written to between the previous capture, or the restore from a snapshot, and this capture?
+    ///
+    /// Such pages are the ones most likely to be written to again.
+    pub(crate) fn is_recently_written(&self) -> bool {
+        self.written
+    }
+}
+
+impl core::ops::Deref for CapturedPage {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
 /// A manager of [`Page`]s.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Pages {
     /// The collection of pages under management.
     ///
     /// A `None` here is a page that was previously allocated and then became empty during [`Self::delete_row`].
-    pages: Vec<Option<Box<Page>>>,
+    pages: Vec<Option<PageSlot>>,
     /// Indexes into [`self.pages`](Self::pages) which hold `None`, where newly-allocated pages can be inserted.
     ///
     /// When freeing a page other than the last one, resulting in a `None` in [`self.pages`](Self::pages),
@@ -72,13 +236,50 @@ impl Pages {
     pub fn get(&self, page_index: PageIndex) -> Option<&Page> {
         self.pages
             .get(page_index.idx())
-            .and_then(|page_slot| page_slot.as_deref())
+            .and_then(|page_slot| page_slot.as_ref())
+            .map(PageSlot::get)
     }
 
     pub fn get_mut(&mut self, page_index: PageIndex) -> Option<&mut Page> {
         self.pages
             .get_mut(page_index.idx())
-            .and_then(|page_slot| page_slot.as_deref_mut())
+            .and_then(|page_slot| page_slot.as_mut())
+            .map(PageSlot::get_mut)
+    }
+
+    /// Returns the number of page slots, including those of freed pages.
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns whether there are no page slots.
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Captures all pages as they are now, sharing them with the returned [`CapturedPages`].
+    ///
+    /// Takes time linear in the number of pages, and neither reads nor copies any of them.
+    pub(crate) fn capture(&mut self) -> CapturedPages {
+        let mut captured = Vec::with_capacity(self.pages.len());
+        self.pages = mem::take(&mut self.pages)
+            .into_iter()
+            .map(|slot| {
+                let (slot, page) = slot.map(PageSlot::capture).unzip();
+                captured.push(page);
+                slot
+            })
+            .collect();
+        captured
+    }
+
+    /// Takes back the pages shared by [`Self::capture`] that are no longer held by a capture,
+    /// so that reaching them takes one pointer less.
+    pub(crate) fn release_captured(&mut self) {
+        self.pages = mem::take(&mut self.pages)
+            .into_iter()
+            .map(|slot| slot.map(PageSlot::release))
+            .collect();
     }
 
     /// Is there space to allocate another page?
@@ -105,13 +306,14 @@ impl Pages {
     ///
     /// The `recycle` closure is called for each page, so page allocations can
     /// be put into the shared page pool or resident cache.
-    pub(crate) fn clear(&mut self, mut recycle: impl FnMut(PageIndex, Box<Page>)) {
+    /// It gets `None` for a page that a [`CapturedPages`] still holds.
+    pub(crate) fn clear(&mut self, mut recycle: impl FnMut(PageIndex, Option<Box<Page>>)) {
         self.non_full_pages.clear();
         for (index, slot) in self.pages.iter_mut().enumerate() {
             let index = PageIndex(index as _);
             if let Some(page) = slot.take() {
                 assert!(self.free_page_slots.insert(index));
-                recycle(index, page);
+                recycle(index, page.into_page());
             } else {
                 assert!(self.free_page_slots.contains(&index));
             }
@@ -119,7 +321,10 @@ impl Pages {
         assert_eq!(self.free_page_slots.len(), self.pages.len());
     }
 
-    pub fn free_empty_page(&mut self, page_index: PageIndex) -> Box<Page> {
+    /// Free the page at `page_index`, which must be present and hold no rows.
+    ///
+    /// Returns the page for reuse, or `None` if a [`CapturedPages`] still holds it.
+    pub(crate) fn free_empty_page(&mut self, page_index: PageIndex) -> Option<Box<Page>> {
         let page = self.get(page_index).expect("page to free to have been present");
 
         assert_eq!(page.num_rows(), 0);
@@ -134,7 +339,7 @@ impl Pages {
         let newly_inserted_into_free_pages_set = self.free_page_slots.insert(page_index);
 
         assert!(newly_inserted_into_free_pages_set);
-        page
+        page.into_page()
     }
 
     pub(crate) fn next_page_index(&self) -> Result<PageIndex, Error> {
@@ -148,11 +353,11 @@ impl Pages {
     #[inline]
     pub(crate) fn install_page(&mut self, index: PageIndex, page: Box<Page>) {
         if index.idx() == self.pages.len() {
-            self.pages.push(Some(page));
+            self.pages.push(Some(PageSlot::new_written(page)));
         } else {
             assert!(self.pages[index.idx()].is_none());
             self.free_page_slots.remove(&index);
-            self.pages[index.idx()] = Some(page);
+            self.pages[index.idx()] = Some(PageSlot::new_written(page));
         }
     }
 
@@ -204,14 +409,14 @@ impl Pages {
             // If `self` contains holes from previously-freed pages,
             // fill the lowest-`PageIndex` such hole.
             let page = pool.take_with_fixed_row_size(fixed_row_size);
-            self.pages[idx.idx()] = Some(page);
+            self.pages[idx.idx()] = Some(PageSlot::new_written(page));
             Ok(idx)
         } else {
             // If `self` is currently dense, try to put the new page at the end.
             let new_idx = self.can_allocate_new_page()?;
 
             let page = pool.take_with_fixed_row_size(fixed_row_size);
-            self.pages.push(Some(page));
+            self.pages.push(Some(PageSlot::new_written(page)));
 
             Ok(new_idx)
         }
@@ -458,18 +663,28 @@ impl Pages {
             .enumerate()
             .filter_map(|(idx, page)| page.is_none().then_some(PageIndex(idx as _)))
             .collect();
-        self.pages = pages;
+        self.pages = pages.into_iter().map(|page| page.map(PageSlot::new_restored)).collect();
     }
 
+    /// Consumes the page manager, returning the page in each slot, or `None` if it was freed.
+    ///
+    /// Pages that a [`CapturedPages`] still holds are copied.
     pub(crate) fn into_page_slots(self) -> impl Iterator<Item = Option<Box<Page>>> {
-        self.pages.into_iter()
+        self.pages.into_iter().map(|slot| slot.map(PageSlot::into_page_or_copy))
     }
 
-    /// Consumes the page manager, returning all the pages it held.
+    /// Consumes the page manager, returning the page in each slot for reuse,
+    /// or `None` if it was freed or if a [`CapturedPages`] still holds it.
+    pub(crate) fn into_reusable_page_slots(self) -> impl Iterator<Item = Option<Box<Page>>> {
+        self.pages.into_iter().map(|slot| slot.and_then(PageSlot::into_page))
+    }
+
+    /// Consumes the page manager, returning all the pages it held,
+    /// except for those a [`CapturedPages`] still holds.
     ///
     /// Indexes in the iterator will not necessarily correspond to the pages' `PageIndex`es.
     pub fn into_page_iter(self) -> impl Iterator<Item = Box<Page>> {
-        self.pages.into_iter().flatten()
+        self.into_reusable_page_slots().flatten()
     }
 
     /// Iterate over only those pages in `self` that are present.
@@ -478,7 +693,7 @@ impl Pages {
     /// `pages.iter_present_pages().enumerate()` does not yield the correct `PageIndex`es for the yielded pages.
     /// Use [`Self::iter_present_pages_with_page_index`] for a version that also yields correct `PageIndex`es.
     pub fn iter_present_pages(&self) -> impl Iterator<Item = &Page> {
-        self.pages.iter().filter_map(|page| page.as_deref())
+        self.pages.iter().flatten().map(PageSlot::get)
     }
 
     /// Iterate over only those pages in `self` that are present, paired with their `PageIndex`es.
@@ -486,20 +701,209 @@ impl Pages {
         self.pages
             .iter()
             .enumerate()
-            .filter_map(|(idx, page)| page.as_deref().map(|page| (PageIndex(idx as u64), page)))
+            .filter_map(|(idx, slot)| slot.as_ref().map(|slot| (PageIndex(idx as u64), slot.get())))
     }
 }
 
-impl Deref for Pages {
-    type Target = [Option<Box<Page>>];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{page::tests::u64_row_size, var_len::AlignedVarLenOffsets};
+    use spacetimedb_sats::bsatn;
 
-    fn deref(&self) -> &Self::Target {
-        &self.pages
+    const VISITOR: AlignedVarLenOffsets<'_> = AlignedVarLenOffsets::from_offsets(&[]);
+
+    fn insert(pages: &mut Pages, pool: &PagePool, val: u64) -> (PageIndex, PageOffset) {
+        unsafe {
+            pages.insert_row(
+                pool,
+                &VISITOR,
+                u64_row_size(),
+                &val.to_le_bytes(),
+                &[],
+                &mut BlobSet::new_for_test(),
+            )
+        }
+        .unwrap()
     }
-}
 
-impl DerefMut for Pages {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.pages
+    /// Returns `num_pages` full pages.
+    fn full_pages(num_pages: usize) -> Pages {
+        let pool = PagePool::new_for_test();
+        let mut pages = Pages::default();
+        for val in 0.. {
+            insert(&mut pages, &pool, val);
+            if pages.len() == num_pages && pages.non_full_pages.is_empty() {
+                break;
+            }
+        }
+        pages
+    }
+
+    fn delete_row(pages: &mut Pages, page: usize, row: usize) {
+        let ptr = RowPointer::new(
+            false,
+            PageIndex(page as u64),
+            PageOffset((row * u64_row_size().len()) as u16),
+            crate::indexes::SquashedOffset::COMMITTED_STATE,
+        );
+        unsafe { pages.delete_row(&VISITOR, u64_row_size(), ptr, &mut BlobSet::new_for_test()) };
+    }
+
+    fn page(pages: &Pages, idx: u64) -> &Page {
+        pages.get(PageIndex(idx)).unwrap()
+    }
+
+    fn live(pages: &Pages) -> Vec<*const Page> {
+        pages.iter_present_pages().map(|page| page as *const Page).collect()
+    }
+
+    fn bytes(page: &Page) -> Vec<u8> {
+        bsatn::to_vec(page).unwrap()
+    }
+
+    #[test]
+    fn a_write_copies_only_a_page_a_capture_still_holds() {
+        let mut pages = full_pages(3);
+        let before = live(&pages);
+        let contents: Vec<_> = pages.iter_present_pages().map(bytes).collect();
+
+        let mut captured: Vec<CapturedPage> = pages.capture().into_iter().flatten().collect();
+        assert_eq!(live(&pages), before);
+        assert_eq!(
+            Vec::from_iter(captured.iter().map(|page| &**page as *const Page)),
+            before
+        );
+
+        // The capture is done with the first page, so a write to it goes to the same memory.
+        drop(captured.remove(0));
+        delete_row(&mut pages, 0, 0);
+        assert_eq!(page(&pages, 0).num_rows(), page(&pages, 2).num_rows() - 1);
+        assert_eq!(live(&pages), before);
+
+        // The second is still held, so the first write to it copies it, and the second write does not.
+        delete_row(&mut pages, 1, 0);
+        let after = live(&pages);
+        assert_ne!(after[1], before[1]);
+        assert_eq!(after[2], before[2]);
+        delete_row(&mut pages, 1, 1);
+        assert_eq!(live(&pages), after);
+
+        // The capture did not see any of the writes.
+        assert_eq!(Vec::from_iter(captured.iter().map(|page| bytes(page))), contents[1..]);
+
+        drop(captured);
+        pages.release_captured();
+        assert_eq!(live(&pages), after);
+        let is_owned = |slot: &Option<PageSlot>| matches!(slot.as_ref().unwrap().page, SlotPage::Owned(_));
+        assert!(pages.pages.iter().all(is_owned));
+        assert_eq!(pages.into_page_iter().count(), 3);
+    }
+
+    #[test]
+    fn a_hash_computed_by_a_capture_is_kept_until_the_page_is_written_to() {
+        let mut pages = full_pages(2);
+        assert!(pages.iter_present_pages().all(|page| page.unmodified_hash().is_none()));
+
+        let hashes: Vec<_> = pages
+            .capture()
+            .into_iter()
+            .map(|page| page.unwrap().save_or_get_content_hash())
+            .collect();
+        assert_eq!(
+            Vec::from_iter(pages.iter_present_pages().map(|page| *page.unmodified_hash().unwrap())),
+            hashes
+        );
+
+        delete_row(&mut pages, 0, 0);
+        assert_eq!(page(&pages, 0).unmodified_hash(), None);
+        assert_eq!(page(&pages, 1).unmodified_hash(), Some(&hashes[1]));
+    }
+
+    #[test]
+    fn a_capture_tells_which_pages_were_written_since_the_last_one() {
+        let mut pages = full_pages(3);
+        let written = |pages: &mut Pages| -> Vec<_> {
+            let captured = pages.capture().into_iter();
+            captured.map(|page| page.unwrap().is_recently_written()).collect()
+        };
+        assert_eq!(written(&mut pages), [true, true, true]);
+        delete_row(&mut pages, 1, 0);
+        assert_eq!(written(&mut pages), [false, true, false]);
+        assert_eq!(written(&mut pages), [false, false, false]);
+
+        let restored = pages.into_page_iter().map(Some).collect();
+        let mut pages = Pages::default();
+        pages.set_contents(restored, u64_row_size());
+        assert_eq!(written(&mut pages), [false, false, false]);
+    }
+
+    #[test]
+    fn captures_overlap_and_outlive_the_pages() {
+        let mut pages = full_pages(1);
+        let first_contents = bytes(page(&pages, 0));
+        let first = pages.capture();
+        delete_row(&mut pages, 0, 0);
+        let second_contents = bytes(page(&pages, 0));
+        let second = pages.capture();
+        delete_row(&mut pages, 0, 1);
+        assert_eq!(pages.into_page_iter().count(), 1);
+
+        let contents =
+            |captured: CapturedPages| Vec::from_iter(captured.iter().map(|page| bytes(page.as_ref().unwrap())));
+        assert_eq!(contents(first), [first_contents]);
+        assert_eq!(contents(second), [second_contents]);
+    }
+
+    /// Leaves a table of three pages with its middle page empty but present.
+    fn empty_middle_page() -> (Pages, usize) {
+        let mut pages = full_pages(3);
+        let rows = page(&pages, 1).num_rows();
+        for row in 0..rows {
+            delete_row(&mut pages, 1, row);
+        }
+        (pages, rows)
+    }
+
+    #[test]
+    fn a_freed_page_is_reused_only_once_no_capture_holds_it() {
+        let (mut pages, _) = empty_middle_page();
+        let contents = bytes(page(&pages, 1));
+
+        // Not captured, so the page is there to be reused, and later captures have a hole in its place.
+        assert!(pages.free_empty_page(PageIndex(1)).is_some());
+        assert_eq!(
+            Vec::from_iter(pages.capture().iter().map(|page| page.is_some())),
+            [true, false, true]
+        );
+
+        let (mut pages, _) = empty_middle_page();
+        let captured = pages.capture();
+        assert!(pages.free_empty_page(PageIndex(1)).is_none());
+        assert_eq!(pages.num_present_pages(), 2);
+        // A new page goes to the free slot, and the capture still has the old one.
+        let pool = PagePool::new_for_test();
+        assert_eq!(insert(&mut pages, &pool, 42).0, PageIndex(1));
+        assert_eq!(bytes(captured[1].as_ref().unwrap()), contents);
+        drop(captured);
+
+        let captured = pages.capture();
+        let mut reused = 0;
+        pages.clear(|_, page| reused += page.is_some() as usize);
+        assert_eq!((reused, pages.num_present_pages()), (0, 0));
+        assert_eq!(captured.iter().flatten().count(), 3);
+    }
+
+    #[test]
+    fn pages_taken_over_while_captured_are_copied() {
+        let mut pages = full_pages(2);
+        let before = live(&pages);
+        let mut captured = pages.capture();
+        captured[0] = None;
+
+        let slots: Vec<_> = pages.into_page_slots().map(Option::unwrap).collect();
+        assert_eq!(&*slots[0] as *const Page, before[0]);
+        assert_ne!(&*slots[1] as *const Page, before[1]);
+        assert_eq!(bytes(&slots[1]), bytes(captured[1].as_ref().unwrap()));
     }
 }

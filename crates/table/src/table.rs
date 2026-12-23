@@ -3,9 +3,9 @@ use crate::{
     blob_store::BlobHash,
     page,
     tiered::{
-        BlobError, BlobHandle, BlobReadSet, BlobSet, DiskPinnedBlobHandle, DiskPinnedPageHandle, EvictionError,
-        EvictionPolicy, ObjectStoreError, PageBorrow, PageError, PageHandle, PageManager, PageRef, PageSet,
-        PreparedCommit, ReservedPage,
+        BlobError, BlobHandle, BlobReadSet, BlobSet, CapturedPageSet, DiskPinnedBlobHandle, DiskPinnedPageHandle,
+        EvictionError, EvictionPolicy, ObjectStoreError, PageBorrow, PageError, PageHandle, PageManager, PageRef,
+        PageSet, PreparedCommit, ReservedPage,
     },
     var_len::VarLenMembers as _,
 };
@@ -3435,15 +3435,16 @@ impl Table {
         &self.inner.pages
     }
 
-    /// Iterates over each [`Page`] in this table, ensuring that its hash is computed before yielding it.
+    /// Captures the pages of this table as they are now. See [`PageSet::capture`].
     ///
     /// Used when capturing a snapshot.
-    //
-    // TODO(disk-tables): Avoid faulting in pages that are already on disk.
-    pub fn iter_pages_with_hashes(
-        &mut self,
-    ) -> impl Iterator<Item = Result<Option<(blake3::Hash, PageRef<'_>)>, PageError>> {
-        self.inner.pages.iter_pages_with_hashes()
+    pub fn capture_pages(&mut self) -> Result<CapturedPageSet, PageError> {
+        self.inner.pages.capture()
+    }
+
+    /// Takes back pages that a dropped [`CapturedPageSet`] held. See [`PageSet::release_captured`].
+    pub fn release_captured_pages(&mut self) {
+        self.inner.pages.release_captured();
     }
 
     /// Returns the number of pages storing the physical rows of this table.

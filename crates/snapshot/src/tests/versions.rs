@@ -5,6 +5,7 @@ use spacetimedb_sats::{product, AlgebraicType};
 use spacetimedb_schema::schema::TableSchema;
 use spacetimedb_table::{
     indexes::SquashedOffset,
+    table::Table,
     tiered::{EvictionPolicy, TieredDatabaseStorage, TieredStorageConfig},
 };
 use tempfile::tempdir;
@@ -82,7 +83,7 @@ fn capture(
         storage.blobs().insert(EvictionPolicy::Disk, bytes).unwrap();
     }
     let mut counter = CountCreated::default();
-    writable.write_objects(None, tables.iter_mut(), storage.blobs().scan(), &mut counter)?;
+    writable.write_objects(None, capture_state(&mut tables, &storage), &mut counter)?;
     assert_eq!(counter.objects_written, 2);
     assert_eq!(counter.objects_hardlinked, 0);
 
@@ -421,5 +422,69 @@ async fn remote_hardlinks_across_versions_and_skips_existing_objects() -> anyhow
 
     drop(source);
 
+    Ok(())
+}
+
+/// The files of all objects under `dir`, by their path relative to it, with their inode numbers.
+#[cfg(unix)]
+fn object_inodes(dir: &std::path::Path) -> anyhow::Result<BTreeMap<PathBuf, u64>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut inodes = BTreeMap::new();
+    for prefix in fs::read_dir(dir)? {
+        for object in fs::read_dir(prefix?.path())? {
+            let object = object?;
+            let path = object.path().strip_prefix(dir)?.to_path_buf();
+            inodes.insert(path, object.metadata()?.ino());
+        }
+    }
+    Ok(inodes)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_shares_the_files_of_unchanged_objects_with_the_previous_one() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let root = SnapshotsPath::from_path_unchecked(temp.path());
+    let repo = SnapshotRepository::open(root.clone(), Identity::ZERO, 7)?;
+
+    let storage = TieredDatabaseStorage::empty(TieredStorageConfig::new_for_test());
+    let mut tables = [new_table(TABLE, &storage)];
+    // Enough rows for several pages.
+    let mut row = 0u64;
+    while tables[0].num_rows() < 30_000 {
+        tables[0].insert(storage.blobs(), &product![row])?;
+        row += 1;
+    }
+    for blob in [b"first", b"other"] {
+        storage.blobs().insert(EvictionPolicy::Never, blob).unwrap();
+    }
+    repo.create_snapshot(capture_state(&mut tables, &storage), 1)?
+        .sync_all()?;
+
+    // Change one page, and add one blob.
+    tables[0].insert(storage.blobs(), &product![row])?;
+    storage.blobs().insert(EvictionPolicy::Never, b"added").unwrap();
+    repo.create_snapshot(capture_state(&mut tables, &storage), 2)?
+        .sync_all()?;
+
+    let objects = |offset| root.snapshot_dir(offset).objects();
+    for (kind, first, second, num_unchanged) in [
+        ("pages", objects(1).pages().0, objects(2).pages().0, None),
+        ("blobs", objects(1).blobs().0, objects(2).blobs().0, Some(2)),
+    ] {
+        let first = object_inodes(&first)?;
+        let second = object_inodes(&second)?;
+        let new = second.iter().filter(|(path, _)| !first.contains_key(*path)).count();
+        assert_eq!(new, 1, "{kind}: one object is new");
+        let unchanged = second.len() - new;
+        assert!(unchanged >= 2, "{kind}: {unchanged} objects are unchanged");
+        assert!(num_unchanged.is_none_or(|expected| unchanged == expected));
+        for (path, inode) in second {
+            if let Some(first_inode) = first.get(&path) {
+                assert_eq!(inode, *first_inode, "{kind}: {path:?} is one file in both snapshots");
+            }
+        }
+    }
     Ok(())
 }

@@ -5,20 +5,21 @@ use std::{
     sync::Arc,
 };
 
-use spacetimedb_lib::ProductValue;
+use spacetimedb_lib::{bsatn, ProductValue};
 use spacetimedb_memory_usage::MemoryUsage;
 use spacetimedb_sats::layout::Size;
 
 use crate::{
     indexes::{PageIndex, RowPointer},
     page::{Page, PageCapacity},
-    pages::Pages,
+    pages::{CapturedPage, Pages},
     table::{BlobNumBytes, PreparedInsert, Table, TableError},
     tiered::{
         blob_set::BlobHandle,
         page_manager::{PageFrameWriteGuard, PageHandle, PageManager, PageSlot, PageSlotHandle, ReservedPage},
         storage::DiskObject,
-        BlobSet, BudgetPermit, EvictionError, EvictionPolicy, ObjectStoreError, PageError, PageRead, PageRef,
+        BlobSet, BudgetPermit, EvictionError, EvictionPolicy, ObjectBytes, ObjectStoreError, PageError, PageHash,
+        PageRead, PageRef, TieredStorage,
     },
     var_len::VarLenMembers,
 };
@@ -92,7 +93,7 @@ impl PageStorage {
 impl Drop for PageSet {
     fn drop(&mut self) {
         if let Some(resident) = self.storage.resident_mut() {
-            let pages = std::mem::take(&mut resident.pages).into_page_slots();
+            let pages = std::mem::take(&mut resident.pages).into_reusable_page_slots();
             let permits = std::mem::take(&mut resident.permits);
             for (page, permit) in pages.zip(permits) {
                 if let Some(page) = page {
@@ -100,6 +101,85 @@ impl Drop for PageSet {
                         .recycle_resident(page, permit.expect("present page has a permit"));
                 }
             }
+        }
+    }
+}
+
+/// The pages of a [PageSet] as they were when [PageSet::capture] was called.
+///
+/// Consume it page by page: a page that is still held here is copied when the
+/// live [PageSet] writes to it.
+pub struct CapturedPageSet {
+    /// The pages in the order of their slots, `None` for those that were freed.
+    pages: Vec<Option<CapturedPageSource>>,
+    storage: Arc<TieredStorage>,
+}
+
+enum CapturedPageSource {
+    /// The page is shared with the live [PageSet].
+    Shared(CapturedPage),
+    /// The page is in the tiered storage, where the [DiskObject] keeps it.
+    Stored(DiskObject),
+}
+
+impl CapturedPageSet {
+    /// The number of page slots, including those of freed pages.
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns whether there are no page slots.
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Yields the content of each page slot in order, or `None` if its page was freed.
+    pub fn into_pages(self) -> impl Iterator<Item = Option<CapturedPageContent>> {
+        let Self { pages, storage } = self;
+        pages.into_iter().map(move |page| {
+            page.map(|source| CapturedPageContent {
+                source,
+                storage: storage.clone(),
+            })
+        })
+    }
+}
+
+/// A single page of a [CapturedPageSet].
+pub struct CapturedPageContent {
+    source: CapturedPageSource,
+    storage: Arc<TieredStorage>,
+}
+
+impl CapturedPageContent {
+    /// Whether the live [PageSet] is likely to write to this page again soon,
+    /// and will have to copy it if it is still held here by then.
+    pub fn is_likely_written_soon(&self) -> bool {
+        match &self.source {
+            CapturedPageSource::Shared(page) => page.is_recently_written(),
+            CapturedPageSource::Stored(_) => false,
+        }
+    }
+
+    /// Returns the page's content hash.
+    ///
+    /// If it has to be computed, it is stored in the page, which the live
+    /// [PageSet] still uses unless the page has been written to.
+    pub fn content_hash(&self) -> PageHash {
+        match &self.source {
+            CapturedPageSource::Shared(page) => PageHash::from(&**page),
+            CapturedPageSource::Stored(object) => *object
+                .key()
+                .as_page_hash()
+                .expect("the backing object of a page is a page"),
+        }
+    }
+
+    /// Returns the page in the serialized form it has in a snapshot.
+    pub fn to_bytes(&self) -> Result<ObjectBytes, PageError> {
+        match &self.source {
+            CapturedPageSource::Shared(page) => Ok(bsatn::to_vec(&**page).expect("a page serializes").into()),
+            CapturedPageSource::Stored(object) => Ok(self.storage.read(object.key())?),
         }
     }
 }
@@ -183,7 +263,10 @@ impl ResidentPages {
     fn recycle_empty_page(&mut self, manager: &PageManager, index: PageIndex) {
         let page = self.pages.free_empty_page(index);
         let permit = self.permits[index.idx()].take().expect("present page has a permit");
-        manager.recycle_resident(page, permit);
+        // A page a snapshot still holds is dropped with the snapshot's reference to it.
+        if let Some(page) = page {
+            manager.recycle_resident(page, permit);
+        }
     }
 }
 
@@ -508,34 +591,52 @@ impl PageSet {
             .expect("row reference points at a present page")
     }
 
-    /// Iterate over all pages in this page set, ensuring that the page's hash
-    /// is computed before yielding it.
+    /// Capture the pages of this set as they are now, for a snapshot of them to
+    /// be written while the set is in use.
     ///
-    /// This will fault in each page if it is not resident.
+    /// Directly owned pages are shared with the [CapturedPageSet], without
+    /// reading or copying any of them. The first write to a page while it is
+    /// still held by the capture copies it. See [Pages::capture].
     ///
-    /// Used when capturing a snapshot.
-    pub(crate) fn iter_pages_with_hashes(
-        &mut self,
-    ) -> impl Iterator<Item = Result<Option<(blake3::Hash, PageRef<'_>)>, PageError>> {
-        match &mut self.storage {
-            PageStorage::Resident(resident) => itertools::Either::Left(resident.pages.iter_mut().map(|page| {
-                Ok(page.as_deref_mut().map(|page| {
-                    let hash = page.save_or_get_content_hash();
-                    (hash, PageRef::Resident(page))
-                }))
-            })),
-            PageStorage::Tiered(tiered) => itertools::Either::Right(tiered.slots.iter().map(|slot| {
-                if slot.is_absent() {
-                    Ok(None)
-                } else {
-                    let mut page = self.manager.with_page_retry(|fault| {
-                        self.manager
-                            .get_mut_with_fault(slot, self.eviction_policy, self.fixed_row_size, fault)
-                    })?;
-                    let hash = page.save_or_get_content_hash();
-                    Ok(Some((hash, PageRef::Tiered(page.into_page_handle()))))
-                }
-            })),
+    /// Evictable pages are captured as references to their backing objects. A
+    /// page modified since it was last stored is written to the tiered storage
+    /// here, like evicting it would do. Only this can fail.
+    pub(crate) fn capture(&mut self) -> Result<CapturedPageSet, PageError> {
+        let storage = self.manager.storage.clone();
+        let pages = match &mut self.storage {
+            PageStorage::Resident(resident) => resident
+                .pages
+                .capture()
+                .into_iter()
+                .map(|page| page.map(CapturedPageSource::Shared))
+                .collect(),
+            PageStorage::Tiered(tiered) => tiered
+                .slots
+                .iter()
+                .map(|slot| {
+                    let mut slot = slot.lock_ref();
+                    Ok(match &mut *slot {
+                        PageSlot::Absent => None,
+                        PageSlot::NonResident { backing, .. } => Some(backing.clone()),
+                        PageSlot::Resident { handle, backing, .. } => Some(match backing {
+                            Some(backing) => backing.clone(),
+                            None => backing
+                                .insert(storage.write((&*handle).into(), self.eviction_policy)?)
+                                .clone(),
+                        }),
+                    }
+                    .map(CapturedPageSource::Stored))
+                })
+                .collect::<Result<_, PageError>>()?,
+        };
+        Ok(CapturedPageSet { pages, storage })
+    }
+
+    /// Take back the pages that [Self::capture] shared with a [CapturedPageSet]
+    /// which has been dropped since.
+    pub(crate) fn release_captured(&mut self) {
+        if let Some(resident) = self.storage.resident_mut() {
+            resident.pages.release_captured();
         }
     }
 
@@ -865,7 +966,9 @@ impl PageSet {
         if let Some(resident) = self.storage.resident_mut() {
             resident.pages.clear(|index, page| {
                 let permit = resident.permits[index.idx()].take().expect("present page has a permit");
-                self.manager.recycle_resident(page, permit);
+                if let Some(page) = page {
+                    self.manager.recycle_resident(page, permit);
+                }
             });
         } else {
             let tiered = self.storage.tiered_mut();

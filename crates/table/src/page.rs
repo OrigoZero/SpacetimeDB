@@ -46,7 +46,8 @@ use super::{
 use core::{mem, ops::ControlFlow};
 use spacetimedb_sats::layout::{Size, MIN_ROW_SIZE};
 use spacetimedb_sats::memory_usage::MemoryUsage;
-use spacetimedb_sats::{de::Deserialize, ser::Serialize};
+use spacetimedb_sats::{de::Deserialize, impl_deserialize, impl_serialize, ser::Serialize};
+use std::sync::OnceLock;
 use thiserror::Error;
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -138,7 +139,7 @@ impl FreeCellRef {
 
 /// All the fixed size header information.
 #[repr(C)] // Required for a stable ABI.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)] // So we can dump and restore pages during snapshotting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] // So we can dump and restore pages during snapshotting.
 struct FixedHeader {
     /// A pointer to the head of the freelist which stores
     /// all the unused (freed) fixed row cells.
@@ -313,7 +314,7 @@ impl VarHeader {
 /// as the whole [`Page`] is `Box`ed.
 #[repr(C)] // Required for a stable ABI.
 #[repr(align(64))] // Alignment must be same as `VarLenGranule::SIZE`.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)] // So we can dump and restore pages during snapshotting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] // So we can dump and restore pages during snapshotting.
 pub(super) struct PageHeader {
     /// The header data relating to the fixed component of a row.
     fixed: FixedHeader,
@@ -324,8 +325,23 @@ pub(super) struct PageHeader {
     /// and `None` otherwise.
     ///
     /// This means that modifications to the page always sets this field to `None`.
-    unmodified_hash: Option<blake3::Hash>,
+    unmodified_hash: SavedHash,
 }
+
+/// The content hash of a [`Page`], empty until it has been computed.
+///
+/// A shared page can have its hash filled in,
+/// so that a snapshot which hashes a page it shares with the live table saves the live table that work.
+///
+/// Has the same BSATN representation as `Option<blake3::Hash>`.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct SavedHash(OnceLock<blake3::Hash>);
+
+impl_serialize!([] SavedHash, (self, ser) => self.0.get().copied().serialize(ser));
+impl_deserialize!([] SavedHash, de => {
+    let hash = <Option<blake3::Hash>>::deserialize(de)?;
+    Ok(Self(hash.map(OnceLock::from).unwrap_or_default()))
+});
 
 impl MemoryUsage for PageHeader {
     fn heap_usage(&self) -> usize {
@@ -347,7 +363,7 @@ impl PageHeader {
         Self {
             fixed: FixedHeader::new(max_rows_in_page),
             var: VarHeader::default(),
-            unmodified_hash: None,
+            unmodified_hash: SavedHash::default(),
         }
     }
 
@@ -357,7 +373,7 @@ impl PageHeader {
     fn reset_for(&mut self, max_rows_in_page: usize) {
         self.fixed.reset_for(max_rows_in_page);
         self.var.clear();
-        self.unmodified_hash = None;
+        self.unmodified_hash = SavedHash::default();
     }
 
     /// Resets the header information to its state
@@ -367,7 +383,7 @@ impl PageHeader {
     fn clear(&mut self) {
         self.fixed.clear();
         self.var.clear();
-        self.unmodified_hash = None;
+        self.unmodified_hash = SavedHash::default();
     }
 
     /// Returns the maximum number of rows the page can hold.
@@ -1321,7 +1337,7 @@ impl Page {
     /// This call will clear the unmodified hash
     /// as it is expected that the caller will alter the the page.
     pub fn get_fixed_row_data_mut(&mut self, start: PageOffset, fixed_row_size: Size) -> &mut Bytes {
-        self.header.unmodified_hash = None;
+        self.header.unmodified_hash = SavedHash::default();
         &mut self.row_data[start.range(fixed_row_size)]
     }
 
@@ -1446,7 +1462,7 @@ impl Page {
         header.set_row_present(free, fixed_row_size);
 
         // We are and have modified the page, so clear the unmodified hash.
-        self.header.unmodified_hash = None;
+        self.header.unmodified_hash = SavedHash::default();
 
         Some(free)
     }
@@ -1458,7 +1474,7 @@ impl Page {
     fn alloc_fixed_len_from_gap(&mut self, fixed_row_size: Size) -> Option<PageOffset> {
         if gap_enough_size_for_row(self.header.var.first, self.header.fixed.last, fixed_row_size) {
             // We're modifying the page, so clear the unmodified hash.
-            self.header.unmodified_hash = None;
+            self.header.unmodified_hash = SavedHash::default();
 
             // Enough space in the gap; move the high water mark and return the old HWM.
             // `fixed.last` points *after* the highest-indexed fixed-len row,
@@ -1545,7 +1561,7 @@ impl Page {
     /// layout must contain no variable-length members or external blob references.
     #[inline]
     pub(crate) unsafe fn delete_fixed_row(&mut self, fixed_row: PageOffset, fixed_row_size: Size) {
-        self.header.unmodified_hash = None;
+        self.header.unmodified_hash = SavedHash::default();
         let (mut fixed, _) = self.split_fixed_var_mut();
         // SAFETY: The caller guarantees that the row is live and has this size.
         unsafe { fixed.free(fixed_row, fixed_row_size) };
@@ -1573,7 +1589,7 @@ impl Page {
         eviction_policy: EvictionPolicy,
     ) -> BlobNumBytes {
         // We're modifying the page, so clear the unmodified hash.
-        self.header.unmodified_hash = None;
+        self.header.unmodified_hash = SavedHash::default();
 
         let (mut fixed, mut var) = self.split_fixed_var_mut();
 
@@ -1836,6 +1852,14 @@ impl Page {
         })
     }
 
+    /// Returns a copy of this page in a heap allocation of its own.
+    pub(super) fn boxed_copy(&self) -> Box<Self> {
+        let mut copy = Self::new_with_max_row_count(self.header.max_rows_in_page());
+        copy.header = self.header.clone();
+        copy.row_data.copy_from_slice(&self.row_data);
+        copy
+    }
+
     /// Make `self` empty, removing all rows from it and resetting the high water marks to zero.
     ///
     /// This also clears the `unmodified_hash`.
@@ -1913,22 +1937,20 @@ impl Page {
     }
 
     /// Computes the content hash of this page and saves it to [`PageHeader::unmodified_hash`].
-    pub fn save_content_hash(&mut self) {
-        let hash = self.content_hash();
-        self.header.unmodified_hash = Some(hash);
+    ///
+    /// Does nothing if the hash is already saved.
+    pub fn save_content_hash(&self) {
+        self.save_or_get_content_hash();
     }
 
     /// Return the page's content hash, computing and saving it if it is not already stored.
-    pub fn save_or_get_content_hash(&mut self) -> blake3::Hash {
-        self.unmodified_hash().copied().unwrap_or_else(|| {
-            self.save_content_hash();
-            self.header.unmodified_hash.unwrap()
-        })
+    pub fn save_or_get_content_hash(&self) -> blake3::Hash {
+        *self.header.unmodified_hash.0.get_or_init(|| self.content_hash())
     }
 
     /// Returns the stored unmodified hash, if any.
     pub fn unmodified_hash(&self) -> Option<&blake3::Hash> {
-        self.header.unmodified_hash.as_ref()
+        self.header.unmodified_hash.0.get()
     }
 
     pub fn metadata(&self, fixed_row_size: Size) -> PageMetadata {
@@ -2161,7 +2183,7 @@ pub(crate) mod tests {
     use spacetimedb_sats::bsatn;
     use spacetimedb_sats::layout::row_size_for_type;
 
-    fn u64_row_size() -> Size {
+    pub(crate) fn u64_row_size() -> Size {
         let fixed_row_size = row_size_for_type::<u64>();
         assert_eq!(fixed_row_size.len(), 8);
         fixed_row_size
@@ -2241,9 +2263,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn hash_unmodified_save_get(page: &mut Page) -> blake3::Hash {
-        assert_eq!(page.header.unmodified_hash, None);
+        assert_eq!(page.unmodified_hash(), None);
         page.save_content_hash();
-        page.header.unmodified_hash.unwrap()
+        *page.unmodified_hash().unwrap()
     }
 
     #[test]
@@ -2343,7 +2365,7 @@ pub(crate) mod tests {
         }
 
         // Hash is unchanged.
-        assert_eq!(page.header.unmodified_hash, Some(hash_pre_iter));
+        assert_eq!(page.unmodified_hash(), Some(&hash_pre_iter));
     }
 
     #[test]
@@ -2509,7 +2531,7 @@ pub(crate) mod tests {
             assert_eq!(next, None);
 
             // Iteration and reading did not change the hash.
-            assert_eq!(hash_pre_iter, page.header.unmodified_hash.unwrap());
+            assert_eq!(hash_pre_iter, *page.unmodified_hash().unwrap());
         }
 
         #[test]
@@ -2545,7 +2567,7 @@ pub(crate) mod tests {
             assert!(chunks_iter.next().is_none());
 
             // Reading did not alter the hash.
-            assert_eq!(hash_post_ins, page.header.unmodified_hash.unwrap());
+            assert_eq!(hash_post_ins, *page.unmodified_hash().unwrap());
         }
     }
 
@@ -2768,7 +2790,7 @@ pub(crate) mod tests {
         }
 
         // Reading does not alter the hash.
-        assert_eq!(hash_pre_iter, page.header.unmodified_hash.unwrap());
+        assert_eq!(hash_pre_iter, *page.unmodified_hash().unwrap());
     }
 
     #[test]
@@ -2827,7 +2849,7 @@ pub(crate) mod tests {
         }
 
         // Reading did not alter the hash.
-        assert_eq!(hash_pre_iter, page.header.unmodified_hash.unwrap());
+        assert_eq!(hash_pre_iter, *page.unmodified_hash().unwrap());
     }
 
     #[test]

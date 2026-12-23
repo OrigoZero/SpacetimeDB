@@ -87,6 +87,12 @@ metrics_group!(
         #[buckets(10e-6, 50e-6, 100e-6, 500e-6, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10)]
         pub rdb_txn_cpu_time_sec: HistogramVec,
 
+        #[name = spacetime_snapshot_time_locked_sec]
+        #[help = "The time (in seconds) for which taking a database snapshot kept all transactions waiting, observed once for each of the two times it locks the database"]
+        #[labels(db: Identity)]
+        #[buckets(0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0)]
+        pub snapshot_time_locked: HistogramVec,
+
         #[name = spacetime_message_log_size_bytes]
         #[help = "For a given database, the number of bytes occupied by its message log"]
         #[labels(db: Identity)]

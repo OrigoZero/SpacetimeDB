@@ -1,6 +1,5 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
 
-use parking_lot::RwLockReadGuard;
 use spacetimedb_data_structures::map::IntMap;
 
 use crate::{
@@ -11,90 +10,78 @@ use crate::{
 pub struct ScannedBlob<'a> {
     pub hash: BlobHash,
     pub uses: NonZeroUsize,
-    thunk: ScannedBlobThunk,
+    entry: &'a BlobEntry,
     storage: &'a TieredStorage,
 }
 
 impl<'a> ScannedBlob<'a> {
-    pub fn data(&self) -> Result<impl AsRef<[u8]>, ObjectStoreError> {
-        match &self.thunk {
-            ScannedBlobThunk::Resident(bytes) => Ok(ScannedBlobData::Resident(bytes.clone())),
-            ScannedBlobThunk::Stored { .. } => {
-                let bytes = self.storage.read(self.hash.into())?;
-                Ok(ScannedBlobData::Stored(StoredBlobData { bytes }))
-            }
+    /// Returns `None` if the entry has no uses.
+    fn new(hash: BlobHashWrapper, entry: &'a BlobEntry, storage: &'a TieredStorage) -> Option<Self> {
+        Some(Self {
+            hash: hash.into(),
+            uses: NonZeroUsize::new(entry.uses())?,
+            entry,
+            storage,
+        })
+    }
+
+    /// The bytes of the blob.
+    ///
+    /// The memory of a resident blob is not touched before this is called.
+    pub fn data(&self) -> Result<impl AsRef<[u8]> + use<'a>, ObjectStoreError> {
+        match self.entry {
+            BlobEntry::Resident { blob, .. } => Ok(ScannedBlobData::Resident(blob)),
+            BlobEntry::NonResident { .. } => Ok(ScannedBlobData::Stored(self.storage.read(self.hash.into())?)),
         }
     }
 
     pub fn size(&self) -> u64 {
-        match &self.thunk {
-            ScannedBlobThunk::Resident(handle) => handle.size(),
-            ScannedBlobThunk::Stored { size } => *size,
-        }
+        self.entry.size()
     }
 }
 
-enum ScannedBlobThunk {
-    Resident(BlobHandle),
-    Stored { size: u64 },
+enum ScannedBlobData<'a> {
+    Resident(&'a BlobHandle),
+    Stored(ObjectBytes),
 }
 
-enum ScannedBlobData {
-    Resident(BlobHandle),
-    Stored(StoredBlobData),
-}
-
-impl AsRef<[u8]> for ScannedBlobData {
+impl AsRef<[u8]> for ScannedBlobData<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Resident(bytes) => bytes,
-            Self::Stored(data) => &data.bytes,
+            Self::Stored(bytes) => bytes,
         }
     }
 }
 
-struct StoredBlobData {
-    bytes: ObjectBytes,
+/// The blobs of a set as they were when [BlobSet::capture] was called.
+///
+/// The set can be used and changed while this exists. Iteration yields the bytes
+/// of resident blobs, and loads non-resident blobs from storage when requested.
+/// Loading non-resident blobs is **not** subject to budget accounting.
+///
+/// [BlobSet::capture]: super::BlobSet::capture
+pub struct CapturedBlobs {
+    entries: Arc<IntMap<BlobHashWrapper, BlobEntry>>,
+    storage: Arc<TieredStorage>,
 }
 
-/// Provides iteration over all blobs in the set.
-///
-/// Yields the [BlobHandle] of resident blobs, and loads non-resident blobs from
-/// storage when requested. Loading non-resident blobs is **not** subject to
-/// budget accounting.
-///
-/// **NOTE** that values of this type hold a read lock of the entry map. A
-/// [BlobScan] must be dropped before entering a section that may trigger
-/// eviction.
-///
-/// Created by [BlobSet::scan].
-pub struct BlobScan<'a> {
-    entries: RwLockReadGuard<'a, IntMap<BlobHashWrapper, BlobEntry>>,
-    storage: &'a TieredStorage,
-}
-
-impl<'a> BlobScan<'a> {
-    pub(super) const fn new(
-        storage: &'a TieredStorage,
-        entries: RwLockReadGuard<'a, IntMap<BlobHashWrapper, BlobEntry>>,
-    ) -> Self {
+impl CapturedBlobs {
+    pub(super) const fn new(entries: Arc<IntMap<BlobHashWrapper, BlobEntry>>, storage: Arc<TieredStorage>) -> Self {
         Self { entries, storage }
     }
 
-    pub fn iter(&'a self) -> impl Iterator<Item = ScannedBlob<'a>> + 'a {
-        self.entries.iter().filter_map(move |(&hash, entry)| {
-            let uses = NonZeroUsize::new(entry.uses())?;
-            let thunk = match entry {
-                BlobEntry::Resident { blob, .. } => ScannedBlobThunk::Resident(blob.clone()),
-                BlobEntry::NonResident { size, .. } => ScannedBlobThunk::Stored { size: *size },
-            };
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
 
-            Some(ScannedBlob {
-                hash: hash.into(),
-                uses,
-                thunk,
-                storage: self.storage,
-            })
-        })
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ScannedBlob<'_>> {
+        self.entries
+            .iter()
+            .filter_map(|(&hash, entry)| ScannedBlob::new(hash, entry, &self.storage))
     }
 }

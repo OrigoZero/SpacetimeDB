@@ -12,13 +12,12 @@ use spacetimedb_primitives::TableId;
 use spacetimedb_sats::{Deserialize, Serialize};
 use spacetimedb_table::{
     page_pool::PagePool,
-    table::Table,
-    tiered::{BlobMap, BlobScan, ObjectKey},
+    tiered::{BlobMap, ObjectKey},
 };
 
 use crate::{
-    common, remote::ObjectProvider, BlobEntry, ObjectType, ParentRepo, SnapshotError, SnapshotReadKindMetrics,
-    TableEntry, TablePages,
+    common, remote::ObjectProvider, BlobEntry, CapturedState, ObjectType, ParentRepo, SnapshotError,
+    SnapshotReadKindMetrics, TableEntry, TablePages,
 };
 
 pub const SNAPSHOT_VERSION: u8 = 0;
@@ -68,20 +67,18 @@ impl Snapshot {
         self.objects().map(|key| (key.into(), repo.file_path(key)))
     }
 
-    pub(super) fn write_objects<'db, 'a>(
+    pub(super) fn write_objects(
         &mut self,
         repo: &SnapshotRepo,
         parent: Option<&SnapshotRepo>,
-        tables: impl Iterator<Item = &'db mut Table>,
-        blobs: BlobScan<'a>,
+        CapturedState { tables, blobs }: CapturedState,
         counter: &mut CountCreated,
     ) -> Result<(), SnapshotError> {
-        let on_blob_write = |entry| self.blobs.push(entry);
-        let on_table_write = |entry| self.tables.push(entry);
-
         let parent = parent.map(|repo| &repo.inner);
-        common::write_blobs(&repo.inner, parent, on_blob_write, counter, blobs)?;
-        common::write_tables(&repo.inner, parent, on_table_write, counter, tables)?;
+        // The pages go first, as holding on to them costs the live database a copy of each one it writes to,
+        // while blobs never change.
+        self.tables = common::write_tables(&repo.inner, parent, counter, tables)?;
+        self.blobs = common::write_blobs(&repo.inner, parent, counter, blobs)?;
 
         Ok(())
     }

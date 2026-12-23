@@ -1409,19 +1409,17 @@ mod tests {
             })?;
         let mut tables = BTreeMap::new();
         for (id, table) in &mut state.tables {
-            let mut pages = Vec::new();
-            for page in table.iter_pages_with_hashes() {
-                let page = match page? {
-                    Some((_, page)) => {
-                        // Round-trip page bytes as snapshot reconstruction does;
-                        // retain page slots while copying no table-local caches.
-                        let bytes = page.with_page(bsatn::to_vec)?;
-                        Some(bsatn::from_slice(&bytes)?)
-                    }
+            let captured = table.capture_pages()?;
+            let mut pages = Vec::with_capacity(captured.len());
+            for page in captured.into_pages() {
+                // Round-trip page bytes as snapshot reconstruction does;
+                // retain page slots while copying no table-local caches.
+                pages.push(match page {
+                    Some(page) => Some(bsatn::from_slice(&page.to_bytes()?)?),
                     None => None,
-                };
-                pages.push(page);
+                });
             }
+            table.release_captured_pages();
             tables.insert(*id, pages);
         }
         Ok(ReconstructedSnapshot {

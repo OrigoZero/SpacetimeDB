@@ -38,15 +38,10 @@ impl Hash for PageHash {
     }
 }
 
-impl From<&mut Page> for PageHash {
-    fn from(page: &mut Page) -> Self {
-        Self(page.save_or_get_content_hash())
-    }
-}
-
 impl From<&Page> for PageHash {
+    /// Computes the content hash of the page and saves it there, unless it is saved already.
     fn from(page: &Page) -> Self {
-        Self(page.content_hash())
+        Self(page.save_or_get_content_hash())
     }
 }
 
@@ -205,8 +200,8 @@ impl From<PageHash> for ObjectKey {
     }
 }
 
-impl From<&mut Page> for ObjectKey {
-    fn from(page: &mut Page) -> Self {
+impl From<&Page> for ObjectKey {
+    fn from(page: &Page) -> Self {
         Self::Page(page.into())
     }
 }

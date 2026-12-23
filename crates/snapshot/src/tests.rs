@@ -4,6 +4,7 @@ use spacetimedb_sats::{product, AlgebraicType};
 use spacetimedb_schema::schema::TableSchema;
 use spacetimedb_table::{
     indexes::SquashedOffset,
+    table::Table,
     tiered::{
         metrics::CacheTier, ByteBudget, ByteBudgetConfig, EvictionPolicy, TieredDatabaseStorage, TieredStorageConfig,
     },
@@ -13,6 +14,16 @@ use tempfile::tempdir;
 use super::*;
 
 mod versions;
+
+fn capture_state(tables: &mut [Table], storage: &TieredDatabaseStorage) -> CapturedState {
+    CapturedState {
+        tables: tables
+            .iter_mut()
+            .map(|table| (table.schema.table_id, table.capture_pages().unwrap()))
+            .collect(),
+        blobs: storage.blobs().capture(),
+    }
+}
 
 #[test]
 fn snapshot_evicts_other_tables_to_load_pages() -> anyhow::Result<()> {
@@ -43,7 +54,7 @@ fn snapshot_evicts_other_tables_to_load_pages() -> anyhow::Result<()> {
 
     let tmp = tempdir()?;
     let repo = SnapshotRepository::open(SnapshotsPath::from_path_unchecked(tmp.path()), Identity::ZERO, 42)?;
-    repo.create_snapshot(tables.iter_mut(), storage.blobs().scan(), 0)?
+    repo.create_snapshot(capture_state(&mut tables, &storage), 0)?
         .sync_all()?;
     let mut snapshot = repo.read_snapshot(0, &pool)?;
     assert_eq!(snapshot.tables.len(), 2);

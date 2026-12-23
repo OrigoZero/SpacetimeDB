@@ -2244,6 +2244,7 @@ pub mod tests_utils {
     use spacetimedb_paths::server::ReplicaDir;
     use spacetimedb_paths::FromPathUnchecked;
     use spacetimedb_runtime::{TokioHandle, TokioRuntime, TokioRuntimeBuilder};
+    use spacetimedb_snapshot::BoxedPendingSnapshot;
     use tempfile::TempDir;
 
     pub enum TestDBDir {
@@ -2632,6 +2633,15 @@ pub mod tests_utils {
 
         pub fn take_snapshot(&self, repo: &DynSnapshotRepo) -> Result<Option<TxOffset>, DBError> {
             Ok(self.inner.take_snapshot(repo)?)
+        }
+
+        /// Take a snapshot up to where its objects are written but not synced,
+        /// and the snapshot is not complete.
+        pub fn start_snapshot(
+            &self,
+            repo: &DynSnapshotRepo,
+        ) -> Result<Option<(TxOffset, BoxedPendingSnapshot)>, DBError> {
+            Ok(self.inner.start_snapshot(repo)?)
         }
     }
 

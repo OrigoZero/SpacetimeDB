@@ -56,6 +56,8 @@ use spacetimedb_schema::{
     schema::{SequenceSchema, TableSchema},
     table_name::TableName,
 };
+#[cfg(feature = "durability")]
+use spacetimedb_snapshot::{CapturedState, SnapshotError};
 use spacetimedb_table::{
     blob_store::BlobHash,
     indexes::{RowPointer, SquashedOffset},
@@ -1211,16 +1213,35 @@ impl CommittedState {
         (table, self.storage.blobs())
     }
 
-    /// Returns an iterator over all persistent tables (i.e., non-ephemeral tables)
+    /// Captures the pages of all persistent (i.e., non-ephemeral) tables and all blobs for a snapshot of the current state.
+    ///
+    /// The captured state shares its memory with `self`,
+    /// so this takes a time that depends on the number of pages, but not on their contents.
+    /// Once the captured state has been dropped, [`Self::release_captured`] should be called.
+    ///
+    /// Tables whose pages may be evicted are the exception. See [`Table::capture_pages`].
     #[cfg(feature = "durability")]
-    pub(super) fn persistent_tables_and_blob_store(&mut self) -> (impl Iterator<Item = &mut Table>, &BlobSet) {
-        (
-            self.tables
-                .iter_mut()
-                .filter(|(table_id, _)| !self.ephemeral_tables.contains(*table_id))
-                .map(|(_, table)| table),
-            self.storage.blobs(),
-        )
+    pub(super) fn capture(&mut self) -> Result<CapturedState> {
+        let tables = self
+            .tables
+            .iter_mut()
+            .filter(|(table_id, _)| !self.ephemeral_tables.contains(*table_id))
+            .map(|(_, table)| Ok((table.schema.table_id, table.capture_pages()?)))
+            .collect::<std::result::Result<_, spacetimedb_table::tiered::PageError>>()
+            .map_err(SnapshotError::from)?;
+        Ok(CapturedState {
+            tables,
+            blobs: self.storage.blobs().capture(),
+        })
+    }
+
+    /// Takes back the memory that was shared with a now dropped [`CapturedState`].
+    #[cfg(feature = "durability")]
+    pub(super) fn release_captured(&mut self) {
+        for table in self.tables.values_mut() {
+            table.release_captured_pages();
+        }
+        self.storage.blobs().release_captured();
     }
 
     #[cfg(feature = "metrics")]

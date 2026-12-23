@@ -19,12 +19,12 @@ use spacetimedb_primitives::TableId;
 use spacetimedb_sats::{Deserialize, Serialize};
 use spacetimedb_table::{
     page_pool::PagePool,
-    table::Table,
-    tiered::{BlobMap, BlobScan, ObjectKey},
+    tiered::{BlobMap, ObjectKey},
 };
 
 use crate::{
-    common, remote::ObjectProvider, v0, ObjectType, ParentRepo, SnapshotError, SnapshotReadKindMetrics, TablePages,
+    common, remote::ObjectProvider, v0, CapturedState, ObjectType, ParentRepo, SnapshotError, SnapshotReadKindMetrics,
+    TablePages,
 };
 
 pub const SNAPSHOT_VERSION: u8 = 1;
@@ -51,34 +51,23 @@ impl Snapshot {
         self.objects().map(|key| (key.into(), repo.file_path(key)))
     }
 
-    pub(super) fn write_objects<'db, 'a>(
+    pub(super) fn write_objects(
         &mut self,
         repo: &SnapshotRepo,
         parent: Option<&ParentRepo>,
-        tables: impl Iterator<Item = &'db mut Table>,
-        blobs: BlobScan<'a>,
+        CapturedState { tables, blobs }: CapturedState,
         counter: &mut CountCreated,
     ) -> Result<(), SnapshotError> {
-        common::write_blobs(
-            &repo.blobs,
-            parent.map(|repo| match repo {
-                ParentRepo::V0(repo) => &repo.inner,
-                ParentRepo::V1(repo) => &repo.blobs,
-            }),
-            |entry| self.0.blobs.push(entry),
-            counter,
-            blobs,
-        )?;
-        common::write_tables(
-            &repo.pages,
-            parent.map(|repo| match repo {
-                ParentRepo::V0(repo) => &repo.inner,
-                ParentRepo::V1(repo) => &repo.blobs,
-            }),
-            |entry| self.0.tables.push(entry),
-            counter,
-            tables,
-        )?;
+        let (parent_pages, parent_blobs) = parent
+            .map(|repo| match repo {
+                ParentRepo::V0(repo) => (&repo.inner, &repo.inner),
+                ParentRepo::V1(repo) => (&repo.pages, &repo.blobs),
+            })
+            .unzip();
+        // The pages go first, as holding on to them costs the live database a copy of each one it writes to,
+        // while blobs never change.
+        self.0.tables = common::write_tables(&repo.pages, parent_pages, counter, tables)?;
+        self.0.blobs = common::write_blobs(&repo.blobs, parent_blobs, counter, blobs)?;
 
         Ok(())
     }

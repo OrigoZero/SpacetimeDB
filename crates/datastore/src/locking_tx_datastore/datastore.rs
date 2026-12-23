@@ -304,9 +304,15 @@ impl Locking {
     /// error.
     #[cfg(feature = "durability")]
     pub fn take_snapshot(&self, repo: &DynSnapshotRepo) -> Result<Option<TxOffset>> {
-        Self::take_snapshot_internal(&self.committed_state, repo)?
+        self.start_snapshot(repo)?
             .map(|(_offset, snap)| snap.sync_all().map_err(Into::into))
             .transpose()
+    }
+
+    /// Take a snapshot like [`Self::take_snapshot`], but return it before it is made durable.
+    #[cfg(feature = "durability")]
+    pub fn start_snapshot(&self, repo: &DynSnapshotRepo) -> Result<Option<(TxOffset, BoxedPendingSnapshot)>> {
+        Self::take_snapshot_internal(&self.committed_state, repo)
     }
 
     pub fn assert_system_tables_match(&self) -> Result<()> {
@@ -328,26 +334,41 @@ impl Locking {
         self.committed_state.read().datastore_memory_bytes()
     }
 
+    /// Take a snapshot of `committed_state` and store it in `repo`, without making it durable.
+    /// See [`Self::take_snapshot`].
+    ///
+    /// `committed_state` is locked twice for a short time:
+    /// to capture the state to write, and to take back the shared memory once it is written.
+    /// Transactions run as usual while the snapshot is being written.
     #[cfg(feature = "durability")]
     pub fn take_snapshot_internal(
         committed_state: &RwLock<CommittedState>,
         repo: &DynSnapshotRepo,
     ) -> Result<Option<(TxOffset, BoxedPendingSnapshot)>> {
-        let mut committed_state = committed_state.write();
-        let Some(tx_offset) = committed_state.next_tx_offset.checked_sub(1) else {
-            return Ok(None);
+        let database_identity = repo.database_identity();
+        let time_locked = DB_METRICS.snapshot_time_locked.with_label_values(&database_identity);
+
+        let (tx_offset, captured) = {
+            let mut committed_state = committed_state.write();
+            let _timer = time_locked.start_timer();
+            let Some(tx_offset) = committed_state.next_tx_offset.checked_sub(1) else {
+                return Ok(None);
+            };
+            (tx_offset, committed_state.capture())
         };
 
-        log::info!(
-            "Capturing snapshot of database {:?} at TX offset {}",
-            repo.database_identity(),
-            tx_offset,
-        );
+        log::info!("Capturing snapshot of database {database_identity:?} at TX offset {tx_offset}");
 
-        let (mut tables, blob_store) = committed_state.persistent_tables_and_blob_store();
-        let unflushed_snapshot = repo.create_snapshot(&mut tables, blob_store.scan(), tx_offset)?;
+        // Release what was captured even if writing it, or capturing all of it, failed.
+        let unflushed_snapshot = captured.and_then(|captured| Ok(repo.create_snapshot(captured, tx_offset)?));
 
-        Ok(Some((tx_offset, unflushed_snapshot)))
+        {
+            let mut committed_state = committed_state.write();
+            let _timer = time_locked.start_timer();
+            committed_state.release_captured();
+        }
+
+        Ok(Some((tx_offset, unflushed_snapshot?)))
     }
 
     /// Returns a list over all the currently connected clients,
