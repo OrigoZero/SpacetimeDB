@@ -7,7 +7,7 @@ use super::{
     indexes::{Bytes, PageIndex, PageOffset, RowHash, RowPointer, SquashedOffset, PAGE_DATA_SIZE},
     page::{FixedLenRowsIter, Page},
     page_pool::PagePool,
-    pages::Pages,
+    pages::{CapturedPages, Pages},
     pointer_map::PointerMap,
     read_column::{ReadColumn, TypeError},
     row_hash::hash_row_in_page,
@@ -2402,14 +2402,16 @@ impl Table {
         &self.inner.pages
     }
 
-    /// Iterates over each [`Page`] in this table, ensuring that its hash is computed before yielding it.
+    /// Captures the pages of this table as they are now. See [`Pages::capture`].
     ///
     /// Used when capturing a snapshot.
-    pub fn iter_pages_with_hashes(&mut self) -> impl Iterator<Item = (blake3::Hash, &Page)> {
-        self.inner.pages.iter_mut().map(|page| {
-            let hash = page.save_or_get_content_hash();
-            (hash, &**page)
-        })
+    pub fn capture_pages(&mut self) -> CapturedPages {
+        self.inner.pages.capture()
+    }
+
+    /// Takes back pages that a dropped [`CapturedPages`] held. See [`Pages::release_captured`].
+    pub fn release_captured_pages(&mut self) {
+        self.inner.pages.release_captured();
     }
 
     /// Returns the number of pages storing the physical rows of this table.

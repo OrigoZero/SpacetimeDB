@@ -39,8 +39,11 @@ impl Compression {
 /// [SnapshotDatabaseState] and stores them on disk.
 ///
 /// A snapshot can be [requested][Self::request_snapshot] and will be taken when
-/// the background task gets scheduled and can acquire a read lock on the
+/// the background task gets scheduled and can acquire a write lock on the
 /// database state, i.e. it happens at some point in the future.
+///
+/// The lock is only held to capture the state, not to write it to disk,
+/// so the database keeps running transactions while a snapshot is being taken.
 ///
 /// If the worker was created with [Compression::Enabled], it will compress
 /// snapshots older than the latest one. Compression errors are logged, but do
@@ -384,5 +387,262 @@ impl Compressor {
                 range, database_identity, elapsed
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+
+    use pretty_assertions::assert_eq;
+    use spacetimedb_datastore::{
+        execution_context::Workload,
+        traits::{Tx as _, TxDatastore as _},
+    };
+    use spacetimedb_lib::{db::raw_def::v9::RawModuleDefV9Builder, AlgebraicType, ProductType};
+    use spacetimedb_paths::{server::SnapshotsPath, FromPathUnchecked as _};
+    use spacetimedb_primitives::TableId;
+    use spacetimedb_sats::{product, raw_identifier::RawIdentifier, ProductValue};
+    use spacetimedb_schema::{def::ModuleDef, schema::Schema as _, schema::TableSchema};
+    use spacetimedb_snapshot::{
+        BoxedPendingSnapshot, CapturedState, ReconstructedSnapshot, SnapshotError, SnapshotRepo, SnapshotRepository,
+    };
+    use spacetimedb_table::page_pool::PagePool;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::db::relational_db::{
+        tests_utils::{begin_mut_tx, insert, TestDB},
+        RelationalDB,
+    };
+
+    /// A row big enough that a few hundred of them take several pages,
+    /// with one column stored in the page and one stored in the blob store.
+    fn row(id: u64) -> ProductValue {
+        product![id, format!("{id:0>800}"), format!("{id:0>5000}")]
+    }
+
+    fn create_table(db: &RelationalDB) -> anyhow::Result<TableId> {
+        let columns = ProductType::from([
+            ("id", AlgebraicType::U64),
+            ("in_page", AlgebraicType::String),
+            ("in_blob_store", AlgebraicType::String),
+        ]);
+        let mut builder = RawModuleDefV9Builder::new();
+        builder.build_table_with_new_type(RawIdentifier::new("rows"), columns, true);
+        let def: ModuleDef = builder.finish().try_into()?;
+        let schema = TableSchema::from_module_def(&def, def.table("rows").unwrap(), (), TableId::SENTINEL);
+        Ok(db.with_auto_commit(Workload::ForTests, |tx| db.create_table(tx, schema))?)
+    }
+
+    /// In a single transaction, delete the rows `delete` and insert the rows `insert_ids`.
+    fn replace_rows(
+        db: &RelationalDB,
+        table_id: TableId,
+        delete: impl IntoIterator<Item = u64>,
+        insert_ids: impl IntoIterator<Item = u64>,
+    ) -> anyhow::Result<TxOffset> {
+        let mut tx = begin_mut_tx(db);
+        db.delete_by_rel(&mut tx, table_id, delete.into_iter().map(row));
+        for id in insert_ids {
+            insert(db, &mut tx, table_id, &row(id))?;
+        }
+        let (tx_offset, ..) = db.commit_tx(tx)?.expect("commit failed");
+        Ok(tx_offset)
+    }
+
+    fn row_ids(datastore: &Locking, table_id: TableId) -> anyhow::Result<BTreeSet<u64>> {
+        let tx = datastore.begin_tx(Workload::ForTests);
+        let ids = datastore
+            .iter_tx(&tx, table_id)?
+            .map(|row_ref| {
+                let found = row_ref.to_product_value();
+                let id = *found.elements[0].as_u64().unwrap();
+                assert_eq!(found, row(id));
+                id
+            })
+            .collect();
+        let _ = datastore.release_tx(tx);
+        Ok(ids)
+    }
+
+    fn live_row_ids(db: &RelationalDB, table_id: TableId) -> anyhow::Result<BTreeSet<u64>> {
+        db.with_read_only(Workload::ForTests, |tx| {
+            Ok(db
+                .iter(tx, table_id)?
+                .map(|row_ref| *row_ref.to_product_value().elements[0].as_u64().unwrap())
+                .collect())
+        })
+    }
+
+    fn restored_row_ids(repo: &DynSnapshotRepo, offset: TxOffset, table_id: TableId) -> anyhow::Result<BTreeSet<u64>> {
+        let pool = PagePool::new_for_test();
+        let snapshot = repo.read_snapshot(offset, &pool)?;
+        row_ids(&Locking::restore_from_snapshot(snapshot, pool)?, table_id)
+    }
+
+    fn open_repo() -> anyhow::Result<(TempDir, SnapshotRepository)> {
+        let dir = tempfile::tempdir()?;
+        let repo = SnapshotRepository::open(SnapshotsPath::from_path_unchecked(dir.path()), Identity::ZERO, 0)?;
+        Ok((dir, repo))
+    }
+
+    /// A snapshot repository which waits for a transaction to commit before it writes a snapshot.
+    struct CommitBeforeWriting<F> {
+        repo: SnapshotRepository,
+        commit: F,
+    }
+
+    impl<F: Fn() + Send + Sync + Clone + 'static> SnapshotRepo for CommitBeforeWriting<F> {
+        type Pending = BoxedPendingSnapshot;
+
+        fn database_identity(&self) -> Identity {
+            self.repo.database_identity()
+        }
+
+        fn create_snapshot(&self, state: CapturedState, tx_offset: TxOffset) -> Result<Self::Pending, SnapshotError> {
+            let (done, wait) = std::sync::mpsc::channel();
+            let commit = self.commit.clone();
+            thread::spawn(move || {
+                commit();
+                let _ = done.send(());
+            });
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("a transaction did not commit while the snapshot was being taken");
+            SnapshotRepo::create_snapshot(&self.repo, state, tx_offset)
+        }
+
+        fn read_snapshot(&self, offset: TxOffset, pool: &PagePool) -> Result<ReconstructedSnapshot, SnapshotError> {
+            self.repo.read_snapshot(offset, pool)
+        }
+
+        fn latest_snapshot_older_than(&self, upper_bound: TxOffset) -> Result<Option<TxOffset>, SnapshotError> {
+            self.repo.latest_snapshot_older_than(upper_bound)
+        }
+
+        fn compress_snapshots(
+            &self,
+            stats: &mut CompressionStats,
+            range: std::ops::Range<TxOffset>,
+        ) -> Result<(), SnapshotError> {
+            self.repo.compress_snapshots(stats, range)
+        }
+
+        fn invalidate_newer_snapshots(&self, upper_bound: TxOffset) -> Result<(), SnapshotError> {
+            self.repo.invalidate_newer_snapshots(upper_bound)
+        }
+
+        fn invalidate_snapshot(&self, tx_offset: TxOffset) -> Result<(), SnapshotError> {
+            self.repo.invalidate_snapshot(tx_offset)
+        }
+    }
+
+    #[test]
+    fn transactions_commit_while_a_snapshot_is_being_written() -> anyhow::Result<()> {
+        let db = TestDB::in_memory()?;
+        let table_id = create_table(&db)?;
+        let before = BTreeSet::from_iter(0..300);
+        let offset = replace_rows(&db, table_id, [], before.iter().copied())?;
+
+        let (_dir, repo) = open_repo()?;
+        let commit_during = CommitBeforeWriting {
+            repo: repo.clone(),
+            commit: {
+                let db = db.db.clone();
+                move || {
+                    // Free slots and blobs, and use some of them again in the same and in new pages.
+                    replace_rows(&db, table_id, (0..300).step_by(2), 300..350).unwrap();
+                    replace_rows(&db, table_id, 300..310, [0, 2, 4]).unwrap();
+                }
+            },
+        };
+        let mut after = BTreeSet::from_iter((1..300).step_by(2));
+        after.extend((310..350).chain([0, 2, 4]));
+
+        assert_eq!(db.take_snapshot(&commit_during)?, Some(offset));
+        assert_eq!(live_row_ids(&db, table_id)?, after);
+        assert_eq!(restored_row_ids(&repo, offset, table_id)?, before);
+
+        // The next snapshot has what was committed during the previous one.
+        let next = db.take_snapshot(&repo)?.unwrap();
+        assert_eq!(next, offset + 2);
+        assert_eq!(restored_row_ids(&repo, next, table_id)?, after);
+        assert_eq!(restored_row_ids(&repo, offset, table_id)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn each_snapshot_is_the_state_at_its_offset_while_transactions_keep_committing() -> anyhow::Result<()> {
+        const NUM_ROWS: u64 = 200;
+        const NUM_SNAPSHOTS: usize = 12;
+
+        let db = TestDB::in_memory()?;
+        let table_id = create_table(&db)?;
+        let first_offset = replace_rows(&db, table_id, [], 0..NUM_ROWS)?;
+
+        // The transaction at `first_offset + n` leaves the rows `n..n + NUM_ROWS`.
+        let stop = AtomicBool::new(false);
+        let (_dir, repo) = open_repo()?;
+        let offsets = thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let offset = replace_rows(&db, table_id, [n - 1], [n - 1 + NUM_ROWS]).unwrap();
+                    assert_eq!(offset, first_offset + n);
+                }
+            });
+            let mut offsets = BTreeSet::new();
+            let res = (|| {
+                while offsets.len() < NUM_SNAPSHOTS {
+                    let latest = offsets.last().copied();
+                    let committed = db.with_read_only(Workload::ForTests, |tx| tx.tx_offset()).into_inner();
+                    if latest.is_none_or(|latest| committed > latest + 1) {
+                        offsets.extend(db.take_snapshot(&repo)?);
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })();
+            stop.store(true, Ordering::Relaxed);
+            res.map(|()| offsets)
+        })?;
+
+        for offset in offsets {
+            let n = offset - first_offset;
+            assert_eq!(
+                restored_row_ids(&repo, offset, table_id)?,
+                BTreeSet::from_iter(n..n + NUM_ROWS)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_cut_off_while_being_written_leaves_the_previous_one_in_place() -> anyhow::Result<()> {
+        let db = TestDB::in_memory()?;
+        let table_id = create_table(&db)?;
+        let (_dir, repo) = open_repo()?;
+
+        let first = replace_rows(&db, table_id, [], 0..100)?;
+        assert_eq!(db.take_snapshot(&repo)?, Some(first));
+
+        // Write the objects of a snapshot, but do not finish it, as if the process died there.
+        let second = replace_rows(&db, table_id, 0..50, 100..150)?;
+        std::mem::forget(db.start_snapshot(&repo)?);
+
+        assert!(repo.snapshot_dir_path(second).0.is_dir());
+        assert_eq!(repo.latest_snapshot()?, Some(first));
+        assert_eq!(restored_row_ids(&repo, first, table_id)?, BTreeSet::from_iter(0..100));
+
+        // The database goes on, and later snapshots are complete.
+        let third = replace_rows(&db, table_id, 50..60, [])?;
+        assert_eq!(db.take_snapshot(&repo)?, Some(third));
+        assert_eq!(restored_row_ids(&repo, third, table_id)?, BTreeSet::from_iter(60..150));
+        Ok(())
     }
 }
