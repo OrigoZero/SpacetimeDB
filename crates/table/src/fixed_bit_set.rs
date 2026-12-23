@@ -157,6 +157,12 @@ mod internal_unsafe {
     }
 }
 
+impl<B: BitBlock> Clone for FixedBitSet<B> {
+    fn clone(&self) -> Self {
+        Self::from_boxed_slice(self.storage().into())
+    }
+}
+
 impl<B: BitBlock> cmp::Eq for FixedBitSet<B> {}
 impl<B: BitBlock> cmp::PartialEq for FixedBitSet<B> {
     fn eq(&self, other: &Self) -> bool {

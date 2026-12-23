@@ -39,6 +39,7 @@ use spacetimedb_primitives::{ColList, IndexId, TableId, ViewId};
 use spacetimedb_sats::memory_usage::MemoryUsage;
 use spacetimedb_sats::{AlgebraicValue, ProductValue};
 use spacetimedb_schema::schema::TableSchema;
+use spacetimedb_snapshot::CapturedState;
 use spacetimedb_table::{
     blob_store::{BlobStore, HashMapBlobStore},
     indexes::{RowPointer, SquashedOffset},
@@ -847,15 +848,30 @@ impl CommittedState {
         (table, blob_store, pool)
     }
 
-    /// Returns an iterator over all persistent tables (i.e., non-ephemeral tables)
-    pub(super) fn persistent_tables_and_blob_store(&mut self) -> (impl Iterator<Item = &mut Table>, &HashMapBlobStore) {
-        (
-            self.tables
-                .iter_mut()
-                .filter(|(table_id, _)| !self.ephemeral_tables.contains(*table_id))
-                .map(|(_, table)| table),
-            &self.blob_store,
-        )
+    /// Captures the pages of all persistent (i.e., non-ephemeral) tables and all blobs for a snapshot of the current state.
+    ///
+    /// The captured state shares its memory with `self`,
+    /// so this takes a time that depends on the number of pages, but not on their contents.
+    /// Once the captured state has been dropped, [`Self::release_captured`] should be called.
+    pub(super) fn capture(&mut self) -> CapturedState {
+        let tables = self
+            .tables
+            .iter_mut()
+            .filter(|(table_id, _)| !self.ephemeral_tables.contains(*table_id))
+            .map(|(_, table)| (table.schema.table_id, table.capture_pages()))
+            .collect();
+        CapturedState {
+            tables,
+            blobs: self.blob_store.capture(),
+        }
+    }
+
+    /// Takes back the memory that was shared with a now dropped [`CapturedState`].
+    pub(super) fn release_captured(&mut self) {
+        for table in self.tables.values_mut() {
+            table.release_captured_pages();
+        }
+        self.blob_store.release_captured();
     }
 
     pub fn report_data_size(&self, database_identity: Identity) {

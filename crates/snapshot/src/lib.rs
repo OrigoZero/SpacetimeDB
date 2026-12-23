@@ -39,10 +39,10 @@ use spacetimedb_paths::FromPathUnchecked;
 use spacetimedb_primitives::TableId;
 use spacetimedb_sats::{bsatn, de::Deserialize, ser::Serialize};
 use spacetimedb_table::{
-    blob_store::{BlobHash, BlobStore, HashMapBlobStore},
+    blob_store::{BlobHash, BlobStore, CapturedBlobs, HashMapBlobStore},
     page::Page,
     page_pool::PagePool,
-    table::Table,
+    pages::CapturedPages,
 };
 use std::fs::{self, File};
 use std::io;
@@ -198,8 +198,8 @@ struct TableEntry {
 /// If [UnflushedSnapshot] is dropped without calling `sync_all`, the [Drop]
 /// impl will attempt to call `sync_all` and log any errors.
 ///
-/// This two-stage snapshot creation exists in order to not introduce additional
-/// latency while the datastore is locked for snapshotting.
+/// Neither stage needs the datastore to be locked.
+/// Only making the [CapturedState] which [SnapshotRepository::create_snapshot] consumes does.
 #[must_use = "snapshots are not durable until `sync_all` is called"]
 pub struct UnflushedSnapshot {
     inner: Option<UnflushedSnapshotInner>,
@@ -352,11 +352,12 @@ impl Snapshot {
     fn write_all_blobs(
         &mut self,
         object_repo: &DirTrie,
-        blobs: &dyn BlobStore,
+        blobs: CapturedBlobs,
         prev_snapshot: Option<&DirTrie>,
         counter: &mut CountCreated,
     ) -> Result<(), SnapshotError> {
-        for (hash, uses, blob) in blobs.iter_blobs() {
+        self.blobs.reserve_exact(blobs.len());
+        for (hash, uses, blob) in blobs.iter() {
             self.write_blob(object_repo, hash, uses, blob, prev_snapshot, counter)?;
         }
         Ok(())
@@ -364,20 +365,18 @@ impl Snapshot {
 
     /// Write a single `page` into the on-disk object repository `object_repo`.
     ///
-    /// `hash` must be the content hash of `page`, and must be stored in `page.unmodified_hash()`.
-    ///
-    /// Returns the `hash` for convenient use with [`Iter::map`] in [`Self::write_table`].
+    /// Returns the content hash of `page`,
+    /// computing it and storing it in `page.unmodified_hash()` if it is not there already.
     ///
     /// If the `prev_snapshot` is supplied, this function will attempt to hardlink the page's on-disk object
     /// from that previous snapshot into `object_repo` rather than creating a fresh object.
     fn write_page(
         object_repo: &DirTrie,
         page: &Page,
-        hash: blake3::Hash,
         prev_snapshot: Option<&DirTrie>,
         counter: &mut CountCreated,
     ) -> Result<blake3::Hash, SnapshotError> {
-        debug_assert!(page.unmodified_hash().copied() == Some(hash));
+        let hash = page.save_or_get_content_hash();
 
         object_repo
             .hardlink_or_write(prev_snapshot, hash.as_bytes(), || bsatn::to_vec(page).unwrap(), counter)
@@ -393,38 +392,39 @@ impl Snapshot {
 
     /// Populate the in-memory snapshot `self`,
     /// and the on-disk object repository `object_repo`,
-    /// with all pages from `table`.
-    fn write_table(
-        &mut self,
-        object_repo: &DirTrie,
-        table: &mut Table,
-        prev_snapshot: Option<&DirTrie>,
-        counter: &mut CountCreated,
-    ) -> Result<(), SnapshotError> {
-        let pages = table
-            .iter_pages_with_hashes()
-            .map(|(hash, page)| Self::write_page(object_repo, page, hash, prev_snapshot, counter))
-            .collect::<Result<Vec<blake3::Hash>, SnapshotError>>()?;
-
-        self.tables.push(TableEntry {
-            table_id: table.schema.table_id,
-            pages,
-        });
-        Ok(())
-    }
-
-    /// Populate the in-memory snapshot `self`,
-    /// and the on-disk object repository `object_repo`,
     /// with all pages from all tables in `tables`.
-    fn write_all_tables<'db>(
+    ///
+    /// The live database copies a page before writing to it for as long as `tables` holds that page.
+    /// Therefore each page is dropped as soon as it is on disk,
+    /// and the pages most likely to be written to again go first.
+    fn write_all_tables(
         &mut self,
         object_repo: &DirTrie,
-        tables: impl Iterator<Item = &'db mut Table>,
+        tables: Vec<(TableId, CapturedPages)>,
         prev_snapshot: Option<&DirTrie>,
         counter: &mut CountCreated,
     ) -> Result<(), SnapshotError> {
-        for table in tables {
-            self.write_table(object_repo, table, prev_snapshot, counter)?;
+        let first_entry = self.tables.len();
+        let mut later = Vec::with_capacity(tables.iter().map(|(_, pages)| pages.len()).sum());
+
+        for (entry_idx, (table_id, pages)) in (first_entry..).zip(tables) {
+            self.tables.push(TableEntry {
+                table_id,
+                // Every hash is filled in below.
+                pages: vec![blake3::Hash::from_bytes([0; blake3::OUT_LEN]); pages.len()],
+            });
+            for (page_idx, page) in pages.into_iter().enumerate() {
+                if page.is_recently_written() {
+                    self.tables[entry_idx].pages[page_idx] =
+                        Self::write_page(object_repo, &page, prev_snapshot, counter)?;
+                } else {
+                    later.push((entry_idx, page_idx, page));
+                }
+            }
+        }
+
+        for (entry_idx, page_idx, page) in later {
+            self.tables[entry_idx].pages[page_idx] = Self::write_page(object_repo, &page, prev_snapshot, counter)?;
         }
         Ok(())
     }
@@ -767,9 +767,10 @@ impl SnapshotRepository {
         self.database_identity
     }
 
-    /// Capture a snapshot of the state of the database at `tx_offset`,
-    /// where `tables` is the committed state of all the tables in the database,
-    /// and `blobs` is the committed state's blob store.
+    /// Write a snapshot of the state of the database at `tx_offset`,
+    /// where `state` is the committed state captured right after that transaction was applied.
+    ///
+    /// The database may be written to while this method runs.
     ///
     /// The returned [UnflushedSnapshot] is **not** durable -- call
     /// [UnflushedSnapshot::sync_all] to finalize it (see the struct docs for
@@ -778,10 +779,9 @@ impl SnapshotRepository {
     /// Also note that the snapshot remains locked for as long as [UnflushedSnapshot]
     /// is alive. It will not appear in [Self::all_snapshots] nor can it be
     /// modified by methods in [SnapshotRepository].
-    pub fn create_snapshot<'db>(
+    pub fn create_snapshot(
         &self,
-        tables: impl Iterator<Item = &'db mut Table>,
-        blobs: &'db dyn BlobStore,
+        state: CapturedState,
         tx_offset: TxOffset,
     ) -> Result<UnflushedSnapshot, SnapshotError> {
         // Invalidate equal to or newer than `tx_offset`.
@@ -830,8 +830,12 @@ impl SnapshotRepository {
 
         // Populate both the in-memory `Snapshot` object and the on-disk object repository
         // with all the blobs and pages.
-        snapshot.write_all_blobs(&object_repo, blobs, prev_snapshot.as_ref(), &mut counter)?;
+        //
+        // The pages go first, as holding on to them costs the live database a copy of each one it writes to,
+        // while blobs never change.
+        let CapturedState { tables, blobs } = state;
         snapshot.write_all_tables(&object_repo, tables, prev_snapshot.as_ref(), &mut counter)?;
+        snapshot.write_all_blobs(&object_repo, blobs, prev_snapshot.as_ref(), &mut counter)?;
 
         log::info!(
             "[{}] SNAPSHOT {:0>20}: Hardlinked {} objects and wrote {} objects",
@@ -1369,6 +1373,17 @@ impl SnapshotRepository {
     }
 }
 
+/// The committed state of a database as it was at one moment, for a [`SnapshotRepo`] to write out.
+///
+/// Shares its memory with the live database.
+/// The database can be read and written to while this exists, and those writes do not show up here.
+pub struct CapturedState {
+    /// The pages of each table which snapshots include.
+    pub tables: Vec<(TableId, CapturedPages)>,
+    /// All large blobs.
+    pub blobs: CapturedBlobs,
+}
+
 /// Snapshot storage backend.
 pub trait SnapshotRepo: Send + Sync {
     type Pending: PendingSnapshot;
@@ -1376,13 +1391,10 @@ pub trait SnapshotRepo: Send + Sync {
     /// Return the database identity associated with this snapshot backend.
     fn database_identity(&self) -> Identity;
 
-    /// Start creating a snapshot at `tx_offset` from the provided tables and blob store.
-    fn create_snapshot<'db>(
-        &self,
-        tables: &mut dyn Iterator<Item = &'db mut Table>,
-        blobs: &'db dyn BlobStore,
-        tx_offset: TxOffset,
-    ) -> Result<Self::Pending, SnapshotError>;
+    /// Start creating a snapshot at `tx_offset` from the provided `state`.
+    ///
+    /// Must drop `state` before returning.
+    fn create_snapshot(&self, state: CapturedState, tx_offset: TxOffset) -> Result<Self::Pending, SnapshotError>;
 
     /// Reconstruct the snapshot at `tx_offset` using the supplied page pool.
     fn read_snapshot(&self, tx_offset: TxOffset, page_pool: &PagePool) -> Result<ReconstructedSnapshot, SnapshotError>;
@@ -1418,15 +1430,8 @@ impl SnapshotRepo for SnapshotRepository {
         SnapshotRepository::database_identity(self)
     }
 
-    fn create_snapshot<'db>(
-        &self,
-        tables: &mut dyn Iterator<Item = &'db mut Table>,
-        blobs: &'db dyn BlobStore,
-        tx_offset: TxOffset,
-    ) -> Result<Self::Pending, SnapshotError> {
-        Ok(Box::new(SnapshotRepository::create_snapshot(
-            self, tables, blobs, tx_offset,
-        )?))
+    fn create_snapshot(&self, state: CapturedState, tx_offset: TxOffset) -> Result<Self::Pending, SnapshotError> {
+        Ok(Box::new(SnapshotRepository::create_snapshot(self, state, tx_offset)?))
     }
 
     fn read_snapshot(&self, tx_offset: TxOffset, page_pool: &PagePool) -> Result<ReconstructedSnapshot, SnapshotError> {
