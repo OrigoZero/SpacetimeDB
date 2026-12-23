@@ -2183,6 +2183,11 @@ pub mod tests_utils {
         ) -> Result<Option<(TxOffset, BoxedPendingSnapshot)>, DBError> {
             Ok(self.inner.start_snapshot(repo)?)
         }
+
+        /// Make `worker` take its snapshots of this database.
+        pub fn set_snapshot_state(&self, worker: &SnapshotWorker) {
+            worker.set_state(self.inner.committed_state.clone());
+        }
     }
 
     impl Deref for TestDB {
