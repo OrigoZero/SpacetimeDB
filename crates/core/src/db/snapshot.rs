@@ -191,6 +191,10 @@ impl SnapshotWorkerActor {
     /// is taken. The offset of each successfully created snapshot is sent to
     /// the `snapshot_created` channel.
     ///
+    /// The database runs transactions while a snapshot is being taken, so more
+    /// requests can arrive in the meantime. A single snapshot serves all the
+    /// requests which are waiting when it is started.
+    ///
     /// If compression is enabled, it is run after successful creation of a
     /// snapshot.
     ///
@@ -202,9 +206,18 @@ impl SnapshotWorkerActor {
     async fn run(mut self) {
         let database_identity = self.snapshot_repo.database_identity();
         let mut database_state: Option<WeakDatabaseState> = None;
-        while let Some(req) = self.snapshot_requests.next().await {
+        let mut next_request = None;
+        loop {
+            let req = match next_request.take() {
+                Some(req) => req,
+                None => match self.snapshot_requests.next().await {
+                    Some(req) => req,
+                    None => break,
+                },
+            };
             match req {
                 Request::TakeSnapshot => {
+                    next_request = self.skip_snapshot_requests();
                     let res = self
                         .maybe_take_snapshot(database_state.as_ref())
                         .await
@@ -219,6 +232,17 @@ impl SnapshotWorkerActor {
                 }
             }
         }
+    }
+
+    /// Drop the waiting requests up to and excluding the first one that is not
+    /// [Request::TakeSnapshot], and return that one.
+    fn skip_snapshot_requests(&mut self) -> Option<Request> {
+        while let Ok(Some(req)) = self.snapshot_requests.try_next() {
+            if !matches!(req, Request::TakeSnapshot) {
+                return Some(req);
+            }
+        }
+        None
     }
 
     async fn maybe_take_snapshot(&self, state: Option<&WeakDatabaseState>) -> anyhow::Result<TxOffset> {
@@ -394,7 +418,10 @@ impl Compressor {
 mod tests {
     use std::{
         collections::BTreeSet,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            OnceLock,
+        },
         thread,
     };
 
@@ -572,6 +599,66 @@ mod tests {
         assert_eq!(next, offset + 2);
         assert_eq!(restored_row_ids(&repo, next, table_id)?, after);
         assert_eq!(restored_row_ids(&repo, offset, table_id)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn requests_made_while_a_snapshot_is_being_taken_share_the_next_one() -> anyhow::Result<()> {
+        let db = TestDB::in_memory()?;
+        let table_id = create_table(&db)?;
+        let first = replace_rows(&db, table_id, [], [0])?;
+
+        // During each of the first two snapshots, a transaction commits and five more snapshots are requested.
+        let (_dir, repo) = open_repo()?;
+        let num_taken = Arc::new(AtomicU64::new(0));
+        let worker = Arc::new(OnceLock::<SnapshotWorker>::new());
+        let commit_during = CommitBeforeWriting {
+            repo: repo.clone(),
+            commit: {
+                let (db, num_taken, worker) = (db.db.clone(), num_taken.clone(), worker.clone());
+                move || {
+                    let n = 1 + num_taken.fetch_add(1, Ordering::Relaxed);
+                    if n <= 2 {
+                        replace_rows(&db, table_id, [], [n]).unwrap();
+                        (0..5).for_each(|_| worker.get().unwrap().request_snapshot());
+                    }
+                }
+            },
+        };
+
+        let rt = tokio::runtime::Runtime::new()?;
+        let _entered = rt.enter();
+        let worker =
+            worker.get_or_init(|| SnapshotWorker::new_tokio_current(Arc::new(commit_during), Compression::Disabled));
+        let mut created = worker.subscribe();
+        let mut wait_for = |offset| {
+            rt.block_on(tokio::time::timeout(
+                Duration::from_secs(60),
+                created.wait_for(|created| *created == offset),
+            ))
+            .map(|res| res.map(drop))
+        };
+
+        db.set_snapshot_state(worker);
+        worker.request_snapshot();
+        wait_for(first + 2)??;
+        assert_eq!(
+            BTreeSet::from_iter(repo.all_snapshots()?),
+            BTreeSet::from_iter(first..=first + 2)
+        );
+        assert_eq!(restored_row_ids(&repo, first + 2, table_id)?, BTreeSet::from([0, 1, 2]));
+
+        // Once a snapshot of another database is there, every request made before it has been handled.
+        let other_db = TestDB::in_memory()?;
+        let other_table_id = create_table(&other_db)?;
+        let mut other_offset = 0;
+        while other_offset <= first + 2 {
+            other_offset = replace_rows(&other_db, other_table_id, [], [other_offset])?;
+        }
+        other_db.set_snapshot_state(worker);
+        worker.request_snapshot();
+        wait_for(other_offset)??;
+        assert_eq!(num_taken.load(Ordering::Relaxed), 4);
         Ok(())
     }
 
