@@ -247,9 +247,10 @@ impl SnapshotWorkerActor {
                 )
             })?;
         let (snapshot_offset, unflushed_snapshot) = maybe_snapshot;
-        self.metrics
-            .snapshot_timing_fsync
-            .observe_closure_duration(|| unflushed_snapshot.sync_all())?;
+        let fsync_timer = self.metrics.snapshot_timing_fsync.clone();
+        runtime
+            .spawn_blocking(move || fsync_timer.observe_closure_duration(|| unflushed_snapshot.sync_all()))
+            .await?;
 
         let elapsed = Duration::from_secs_f64(timer.stop_and_record());
         info!(
