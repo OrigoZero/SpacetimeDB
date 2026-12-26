@@ -112,6 +112,12 @@ pub fn resolve_views_for_sql(tx: &impl SchemaView, expr: ProjectList, auth: &Aut
     }
 }
 
+/// In how many ways may the RLS rules of a query's tables be combined?
+///
+/// Rules are alternatives. A table with two of them stands for a union of two expressions,
+/// and joining three such tables for a union of eight.
+const MAX_COMBINATIONS: usize = 1_024;
+
 /// A list for detecting cycles during RLS resolution.
 enum ResolveList {
     None,
@@ -298,6 +304,14 @@ fn resolve_views_for_expr(
                 }
             }
         }
+    }
+
+    // There is a resolved expression for each way to choose one fragment of every view
+    let combinations = view_def_fragments
+        .iter()
+        .fold(1usize, |n, (_, _, fragments)| n.saturating_mul(fragments.len()));
+    if combinations > MAX_COMBINATIONS {
+        anyhow::bail!("Too many joins of tables with RLS rules: they combine in {combinations} ways, and the limit is {MAX_COMBINATIONS}");
     }
 
     let mut resolved = vec![];
@@ -827,6 +841,27 @@ mod tests {
             assert_eq!(names.iter().filter(|name| name.is_stated(alias)).count(), 1);
             assert_eq!(resolved[0].return_table_id(), Some(TableId(2)));
         }
+
+        Ok(())
+    }
+    /// Each `player` has two filters, so the number of expressions doubles with every join
+    #[test]
+    fn test_number_of_combined_filters() -> anyhow::Result<()> {
+        let tx = SchemaViewer(module_def());
+        let auth = AuthCtx::new(Identity::ZERO, Identity::ONE);
+        let players = |n: usize| {
+            let joins = (1..n).map(|i| format!(" join player p{i} on p0.id = p{i}.id"));
+            format!("select p0.* from player p0{}", joins.collect::<String>())
+        };
+
+        assert_eq!(resolve(&players(3), &tx, &auth)?.len(), 8);
+        assert_eq!(resolve(&players(10), &tx, &auth)?.len(), 1_024);
+        assert!(resolve(&players(11), &tx, &auth).is_err());
+        assert!(resolve(&players(100), &tx, &auth).is_err());
+
+        // RLS does not apply to the owner
+        let owner = AuthCtx::new(Identity::ONE, Identity::ONE);
+        assert_eq!(resolve(&players(100), &tx, &owner)?.len(), 1);
 
         Ok(())
     }
