@@ -1,13 +1,13 @@
 use std::rc::Rc;
 
+use spacetimedb_data_structures::map::HashMap;
 use spacetimedb_lib::identity::AuthCtx;
 use spacetimedb_primitives::TableId;
-use spacetimedb_sats::raw_identifier::RawIdentifier;
 use spacetimedb_sql_parser::ast::BinOp;
 
 use crate::{
     check::{parse_and_type_sub, SchemaView},
-    expr::{AggType, Expr, FieldProject, LeftDeepJoin, ProjectList, ProjectName, RelExpr, Relvar},
+    expr::{AggType, Expr, FieldProject, LeftDeepJoin, ProjectList, ProjectName, RelExpr, Relvar, RelvarName},
 };
 
 /// The main driver of RLS resolution for subscription queries.
@@ -209,7 +209,7 @@ fn resolve_views_for_expr(
     return_table_id: Option<TableId>,
     resolving: Rc<ResolveList>,
     has_param: &mut bool,
-    suffix: &mut usize,
+    next_name: &mut u32,
     auth: &AuthCtx,
 ) -> anyhow::Result<Vec<RelExpr>> {
     let is_return_table = |relvar: &Relvar| return_table_id.is_some_and(|id| relvar.schema.table_id == id);
@@ -265,7 +265,7 @@ fn resolve_views_for_expr(
                 Some(table_id),
                 ResolveList::new(table_id, resolving.clone()),
                 has_param,
-                suffix,
+                next_name,
                 auth,
             )?;
 
@@ -277,7 +277,7 @@ fn resolve_views_for_expr(
                 &alias,
                 fragments,
                 &mut view_fragments,
-                suffix,
+                next_name,
             );
         }
 
@@ -288,11 +288,7 @@ fn resolve_views_for_expr(
 
     /// After we collect all the necessary view definitions and run alpha conversion,
     /// this function handles the actual replacement of the view with its definition.
-    fn expand_views(
-        expr: RelExpr,
-        view_def_fragments: &[(TableId, RawIdentifier, Vec<RelExpr>)],
-        out: &mut Vec<RelExpr>,
-    ) {
+    fn expand_views(expr: RelExpr, view_def_fragments: &[(TableId, RelvarName, Vec<RelExpr>)], out: &mut Vec<RelExpr>) {
         match view_def_fragments {
             [] => out.push(expr),
             [(table_id, alias, fragments), view_def_fragments @ ..] => {
@@ -312,10 +308,14 @@ fn resolve_views_for_expr(
 /// This is the main driver of alpha conversion.
 ///
 /// For each expression that we alpha convert,
-/// we append a unique suffix to the names in that expression,
+/// we replace the names that the filter states with [`RelvarName::Filter`]s
+/// whose numbers are not used anywhere else in the statement,
 /// with the one exception being the name of the return table.
 /// The return table is aliased in the outer expression,
 /// and so we use the same alias in the inner expression.
+///
+/// Names that already are [`RelvarName::Filter`]s come from a filter within this filter.
+/// They are unique, and so they stay as they are.
 ///
 /// Ex.
 ///
@@ -329,27 +329,30 @@ fn resolve_views_for_expr(
 /// SELECT t.* FROM v JOIN t ON v.id = t.id WHERE v.x = 0
 /// ```
 ///
-/// After alpha conversion, the expansion becomes:
+/// After alpha conversion, the expansion becomes the following,
+/// where `#1` stands for `RelvarName::Filter(1)`:
 /// ```sql
 /// SELECT t.*
 /// FROM r AS v
-/// JOIN s AS s_1 ON v.id = s_1.id
+/// JOIN s AS #1  ON v.id = #1.id
 /// JOIN t AS t   ON t.id = v.id WHERE v.x = 0
 /// ```
 fn alpha_rename_fragments(
-    return_name: &RawIdentifier,
-    outer_alias: &RawIdentifier,
+    return_name: &RelvarName,
+    outer_alias: &RelvarName,
     inputs: Vec<RelExpr>,
     output: &mut Vec<RelExpr>,
-    suffix: &mut usize,
+    next_name: &mut u32,
 ) {
     for mut fragment in inputs {
-        *suffix += 1;
-        alpha_rename(&mut fragment, &mut |name: &RawIdentifier| {
-            if name == return_name {
-                return outer_alias.clone();
-            }
-            RawIdentifier::new(name.to_string() + "_" + &suffix.to_string())
+        let mut renamed = HashMap::default();
+        alpha_rename(&mut fragment, &mut |name| match name {
+            name if name == return_name => outer_alias.clone(),
+            RelvarName::Filter(_) => name.clone(),
+            RelvarName::Stated(stated) => RelvarName::Filter(*renamed.entry(stated.clone()).or_insert_with(|| {
+                *next_name += 1;
+                *next_name
+            })),
         });
         output.push(fragment);
     }
@@ -357,13 +360,13 @@ fn alpha_rename_fragments(
 
 /// When expanding a view, we must do an alpha conversion on the view definition.
 /// This involves renaming the table aliases before replacing the view reference.
-fn alpha_rename(expr: &mut RelExpr, f: &mut impl FnMut(&RawIdentifier) -> RawIdentifier) {
+fn alpha_rename(expr: &mut RelExpr, f: &mut impl FnMut(&RelvarName) -> RelvarName) {
     /// Helper for renaming a relvar
-    fn rename(relvar: &mut Relvar, f: &mut impl FnMut(&RawIdentifier) -> RawIdentifier) {
+    fn rename(relvar: &mut Relvar, f: &mut impl FnMut(&RelvarName) -> RelvarName) {
         relvar.alias = f(&relvar.alias);
     }
     /// Helper for renaming a field reference
-    fn rename_field(field: &mut FieldProject, f: &mut impl FnMut(&RawIdentifier) -> RawIdentifier) {
+    fn rename_field(field: &mut FieldProject, f: &mut impl FnMut(&RelvarName) -> RelvarName) {
         field.table = f(&field.table);
     }
     expr.visit_mut(&mut |expr| match expr {
@@ -445,8 +448,8 @@ fn extend_lhs(expr: RelExpr, with: RelExpr) -> RelExpr {
 
 /// Replaces the leaf node determined by `table_id` and `alias` with the subtree `with`.
 /// Ensures the expanded tree stays left deep.
-fn expand_leaf(expr: RelExpr, table_id: TableId, alias: &str, with: &RelExpr) -> RelExpr {
-    let ok = |relvar: &Relvar| relvar.schema.table_id == table_id && relvar.alias.as_ref() == alias;
+fn expand_leaf(expr: RelExpr, table_id: TableId, alias: &RelvarName, with: &RelExpr) -> RelExpr {
+    let ok = |relvar: &Relvar| relvar.schema.table_id == table_id && relvar.alias == *alias;
     match expr {
         RelExpr::RelVar(relvar, ..) if ok(&relvar) => with.clone(),
         RelExpr::RelVar(..) => expr,
@@ -477,8 +480,10 @@ mod tests {
 
     use pretty_assertions as pretty;
 
+    use spacetimedb_data_structures::map::HashSet;
     use spacetimedb_lib::{identity::AuthCtx, AlgebraicType, AlgebraicValue, Identity, ProductType};
     use spacetimedb_primitives::TableId;
+    use spacetimedb_sats::raw_identifier::RawIdentifier;
     use spacetimedb_schema::{
         def::ModuleDef,
         schema::{Schema, TableOrViewSchema, TableSchema},
@@ -487,7 +492,7 @@ mod tests {
 
     use crate::{
         check::{parse_and_type_sub, test_utils::build_module_def, SchemaView},
-        expr::{Expr, FieldProject, LeftDeepJoin, ProjectName, RelExpr, Relvar},
+        expr::{Expr, FieldProject, LeftDeepJoin, ProjectName, RelExpr, Relvar, RelvarName},
     };
 
     use super::resolve_views_for_sub;
@@ -638,14 +643,14 @@ mod tests {
                                     })),
                                     rhs: Relvar {
                                         schema: users_schema.clone(),
-                                        alias: "u_2".into(),
+                                        alias: RelvarName::Filter(1),
                                         delta: None,
                                     },
                                 })),
                                 Expr::BinOp(
                                     BinOp::Eq,
                                     Box::new(Expr::Field(FieldProject {
-                                        table: "u_2".into(),
+                                        table: RelvarName::Filter(1),
                                         field: 0,
                                         ty: AlgebraicType::identity(),
                                     })),
@@ -660,7 +665,7 @@ mod tests {
                                     ty: AlgebraicType::U64,
                                 })),
                                 Box::new(Expr::Field(FieldProject {
-                                    table: "u_2".into(),
+                                    table: RelvarName::Filter(1),
                                     field: 1,
                                     ty: AlgebraicType::U64,
                                 })),
@@ -689,14 +694,14 @@ mod tests {
                                 })),
                                 rhs: Relvar {
                                     schema: admins_schema.clone(),
-                                    alias: "admins_4".into(),
+                                    alias: RelvarName::Filter(2),
                                     delta: None,
                                 },
                             })),
                             Expr::BinOp(
                                 BinOp::Eq,
                                 Box::new(Expr::Field(FieldProject {
-                                    table: "admins_4".into(),
+                                    table: RelvarName::Filter(2),
                                     field: 0,
                                     ty: AlgebraicType::identity(),
                                 })),
@@ -717,6 +722,111 @@ mod tests {
                 ),
             ]
         );
+
+        Ok(())
+    }
+
+    /// The name of each relvar in an expression, outermost join first
+    fn relvar_names(expr: &ProjectName) -> Vec<RelvarName> {
+        let (ProjectName::None(expr) | ProjectName::Some(expr, _)) = expr;
+        let mut names = vec![];
+        expr.visit(&mut |expr| match expr {
+            RelExpr::RelVar(rhs)
+            | RelExpr::LeftDeepJoin(LeftDeepJoin { rhs, .. })
+            | RelExpr::EqJoin(LeftDeepJoin { rhs, .. }, ..) => names.push(rhs.alias.clone()),
+            RelExpr::Select(..) => {}
+        });
+        names
+    }
+
+    /// Whatever a statement calls its tables, it is resolved to the same expression,
+    /// in which only the names that the statement states differ.
+    #[test]
+    fn test_filter_tables_are_apart_from_stated_names() -> anyhow::Result<()> {
+        let tx = SchemaViewer(module_def());
+        let auth = AuthCtx::new(Identity::ZERO, Identity::ONE);
+
+        for alias in ["u", "users", "admins", "#1", "Filter(1)", "1", "U", "é", " "] {
+            let resolved = resolve(&format!("select * from player \"{alias}\""), &tx, &auth)?;
+            let stated = RelvarName::Stated(RawIdentifier::new(alias));
+
+            assert_eq!(resolved.len(), 2);
+            for (i, expr) in resolved.iter().enumerate() {
+                assert_eq!(expr.return_name(), Some(&stated));
+                assert_eq!(expr.return_table_id(), Some(TableId(2)));
+                assert_eq!(
+                    relvar_names(expr),
+                    vec![RelvarName::Filter(i as u32 + 1), stated.clone()]
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Each table of each filter has a name of its own,
+    /// also if a statement reads a table twice.
+    #[test]
+    fn test_filter_tables_are_apart_from_each_other() -> anyhow::Result<()> {
+        let tx = SchemaViewer(module_def());
+        let auth = AuthCtx::new(Identity::ZERO, Identity::ONE);
+        let resolved = resolve(
+            "select a.* from player a join player b on a.id = b.id join users u on b.id = u.id",
+            &tx,
+            &auth,
+        )?;
+
+        // Two filters for each `player`, and one for `users`
+        assert_eq!(resolved.len(), 4);
+        for expr in &resolved {
+            let names = relvar_names(expr);
+            assert_eq!(names.len(), 5);
+            assert_eq!(names.iter().collect::<HashSet<_>>().len(), 5);
+            for name in ["a", "b", "u"] {
+                assert!(names.contains(&name.into()));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A filter within a filter
+    #[test]
+    fn test_nested_filter_tables_are_apart() -> anyhow::Result<()> {
+        /// `player` is filtered by `users`, which is filtered by `admins`.
+        /// Both filters use the same alias, and the outer one an alias like that of a table.
+        struct Nested(SchemaViewer);
+
+        impl SchemaView for Nested {
+            fn table_id(&self, name: &str) -> Option<TableId> {
+                self.0.table_id(name)
+            }
+
+            fn schema_for_table(&self, table_id: TableId) -> Option<Arc<TableOrViewSchema>> {
+                self.0.schema_for_table(table_id)
+            }
+
+            fn rls_rules_for_table(&self, table_id: TableId) -> anyhow::Result<Vec<Box<str>>> {
+                Ok(match table_id {
+                    TableId(0) => vec!["select a.* from users a join admins b on a.id = b.id".into()],
+                    TableId(2) => vec!["select b.* from player b join users a on a.id = b.id".into()],
+                    _ => vec![],
+                })
+            }
+        }
+
+        let tx = Nested(SchemaViewer(module_def()));
+        let auth = AuthCtx::new(Identity::ZERO, Identity::ONE);
+
+        for alias in ["a", "b", "b_1", "a_2", "b_1_2", "player"] {
+            let resolved = resolve(&format!("select * from player {alias}"), &tx, &auth)?;
+            assert_eq!(resolved.len(), 1);
+            let names = relvar_names(&resolved[0]);
+            assert_eq!(names.len(), 3);
+            assert_eq!(names.iter().collect::<HashSet<_>>().len(), 3);
+            assert_eq!(names.iter().filter(|name| name.is_stated(alias)).count(), 1);
+            assert_eq!(resolved[0].return_table_id(), Some(TableId(2)));
+        }
 
         Ok(())
     }
