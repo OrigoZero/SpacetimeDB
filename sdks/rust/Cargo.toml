@@ -61,7 +61,7 @@ thiserror.workspace = true
 base64.workspace = true
 serde_json.workspace = true
 rand.workspace = true
-gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+gloo-timers = { version = "0.4", features = ["futures"], optional = true }
 anymap3 = "1.0.1"
 brotli.workspace = true
 bytes.workspace = true
