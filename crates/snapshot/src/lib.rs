@@ -237,8 +237,12 @@ impl SnapshotError {
 /// so a snapshot should be a point to which an interval can be applied.
 pub const MAGIC: [u8; 4] = *b"txyz";
 
-/// Snapshot format version number.
-pub const CURRENT_SNAPSHOT_VERSION: u8 = 1;
+/// Version number of the format new snapshots are written in. Every version is read.
+///
+/// This is version 0, the layout SpacetimeDB 2.6 writes, with all objects in one directory tree.
+/// A version 0 snapshot can only take objects over from a version 0 parent,
+/// whereas a version 1 snapshot takes them over from either.
+pub const CURRENT_SNAPSHOT_VERSION: u8 = v0::SNAPSHOT_VERSION;
 
 /// ABI version of the module from which this snapshot was created, as [MAJOR, MINOR].
 pub const CURRENT_MODULE_ABI_VERSION: [u16; 2] = [7, 0];
