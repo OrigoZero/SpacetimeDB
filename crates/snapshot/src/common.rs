@@ -4,6 +4,8 @@ use std::{
     fs::{self, File},
     io::{self, Write as _},
     num::NonZeroUsize,
+    panic::resume_unwind,
+    thread,
     time::Instant,
 };
 
@@ -113,14 +115,52 @@ pub(crate) fn read_from_reader(
     Ok((hash, manifest))
 }
 
+/// Apply `f` to all `items` on a number of threads, preserving their order.
+///
+/// Reading a snapshot means reading a lot of small files, which takes many
+/// times longer if done one by one.
+fn read_concurrently<T: Sync, R: Send>(
+    items: &[T],
+    metrics: &mut SnapshotReadKindMetrics,
+    f: impl Fn(&T, &mut SnapshotReadKindMetrics) -> Result<R, SnapshotError> + Sync,
+) -> Result<Vec<R>, SnapshotError> {
+    const THREADS: usize = 16;
+    /// Don't bother to spawn threads for fewer items than this.
+    const MIN_ITEMS: usize = 64;
+
+    let read = |items: &[T]| {
+        let mut metrics = SnapshotReadKindMetrics::default();
+        let results = items
+            .iter()
+            .map(|item| f(item, &mut metrics))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, SnapshotError>((results, metrics))
+    };
+    let chunks = thread::scope(|scope| {
+        items
+            .chunks(items.len().div_ceil(THREADS).max(MIN_ITEMS))
+            .map(|items| scope.spawn(move || read(items)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic)))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let mut results = Vec::with_capacity(items.len());
+    for (chunk, chunk_metrics) in chunks {
+        results.extend(chunk);
+        metrics.disk_bytes += chunk_metrics.disk_bytes;
+        metrics.hash_time += chunk_metrics.hash_time;
+    }
+    Ok(results)
+}
+
 pub(crate) fn reconstruct_blob_store(
     blobs: &[BlobEntry],
     repo: &DirTrie,
     metrics: &mut SnapshotReadKindMetrics,
 ) -> Result<BlobMap, SnapshotError> {
-    let mut blob_store = BlobMap::default();
-
-    for BlobEntry { hash, uses } in blobs {
+    let loaded = read_concurrently(blobs, metrics, |BlobEntry { hash, .. }, metrics| {
         // Read the bytes of the blob object.
         let (buf, disk_bytes) = read_object_with_disk_bytes(repo, &hash.data, ObjectType::Blob(*hash))?;
         metrics.disk_bytes += disk_bytes;
@@ -141,8 +181,13 @@ pub(crate) fn reconstruct_blob_store(
             ));
         }
 
+        Ok(buf.into_boxed_slice())
+    })?;
+
+    let mut blob_store = BlobMap::default();
+    for (BlobEntry { hash, uses }, blob) in blobs.iter().zip(loaded) {
         if let Some(uses) = NonZeroUsize::new(*uses as usize) {
-            blob_store.insert_with_uses(hash, uses, buf.into());
+            blob_store.insert_with_uses(hash, uses, blob);
         }
     }
 
@@ -205,42 +250,39 @@ fn reconstruct_one_table_pages(
     page_pool: &PagePool,
     metrics: &mut SnapshotReadKindMetrics,
 ) -> Result<TablePages, SnapshotError> {
-    pages
-        .iter()
-        .map(|hash| {
-            if *hash == ZERO_HASH_DENOTING_ABSENT_PAGE {
-                Ok(None)
-            } else {
-                // Read the BSATN bytes of the on-disk page object.
-                let (buf, disk_bytes) = read_object_with_disk_bytes(repo, hash.as_bytes(), ObjectType::Page(*hash))?;
-                metrics.disk_bytes += disk_bytes;
+    read_concurrently(pages, metrics, |hash, metrics| {
+        if *hash == ZERO_HASH_DENOTING_ABSENT_PAGE {
+            Ok(None)
+        } else {
+            // Read the BSATN bytes of the on-disk page object.
+            let (buf, disk_bytes) = read_object_with_disk_bytes(repo, hash.as_bytes(), ObjectType::Page(*hash))?;
+            metrics.disk_bytes += disk_bytes;
 
-                // Deserialize the bytes into a `Page`.
-                let page = page_pool.take_deserialize_from(&buf);
-                let page = page.map_err(|cause| {
-                    SnapshotError::deserialize(ObjectType::Page(*hash), repo.root().to_path_buf(), cause)
-                })?;
+            // Deserialize the bytes into a `Page`.
+            let page = page_pool.take_deserialize_from(&buf);
+            let page = page.map_err(|cause| {
+                SnapshotError::deserialize(ObjectType::Page(*hash), repo.root().to_path_buf(), cause)
+            })?;
 
-                // Compute the hash of the page.
-                let hash_start = Instant::now();
-                let computed_hash = page.content_hash();
-                metrics.hash_time += hash_start.elapsed();
+            // Compute the hash of the page.
+            let hash_start = Instant::now();
+            let computed_hash = page.content_hash();
+            metrics.hash_time += hash_start.elapsed();
 
-                // Compare the computed hash to the one recorded in the `Snapshot`,
-                // and fail if they do not match.
-                if *hash != computed_hash {
-                    return Err(SnapshotError::hash_mismatch(
-                        ObjectType::Page(*hash),
-                        *hash.as_bytes(),
-                        *computed_hash.as_bytes(),
-                        repo.root().to_path_buf(),
-                    ));
-                }
-
-                Ok::<Option<Box<Page>>, SnapshotError>(Some(page))
+            // Compare the computed hash to the one recorded in the `Snapshot`,
+            // and fail if they do not match.
+            if *hash != computed_hash {
+                return Err(SnapshotError::hash_mismatch(
+                    ObjectType::Page(*hash),
+                    *hash.as_bytes(),
+                    *computed_hash.as_bytes(),
+                    repo.root().to_path_buf(),
+                ));
             }
-        })
-        .collect()
+
+            Ok::<Option<Box<Page>>, SnapshotError>(Some(page))
+        }
+    })
 }
 
 /// Write all `blobs` to `repo`, and return an entry for each of them.
