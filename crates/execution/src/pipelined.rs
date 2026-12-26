@@ -23,7 +23,7 @@ use crate::{Datastore, DeltaStore, Row, Tuple};
 pub enum ProjectListExecutor {
     Name(Vec<PipelinedProject>),
     View(Vec<ViewProject>),
-    List(Vec<PipelinedExecutor>, Vec<TupleField>),
+    List(Vec<(PipelinedExecutor, Vec<TupleField>)>),
     Limit(Box<ProjectListExecutor>, u64),
     Agg(Vec<PipelinedExecutor>, AggType),
 }
@@ -66,9 +66,12 @@ impl From<ProjectListPlan> for ProjectListExecutor {
                 )
             }
             ProjectListPlan::Name(plan) => Self::Name(plan.into_iter().map(PipelinedProject::from).collect()),
-            ProjectListPlan::List(plan, fields) => {
-                Self::List(plan.into_iter().map(PipelinedExecutor::from).collect(), fields)
-            }
+            ProjectListPlan::List(plans) => Self::List(
+                plans
+                    .into_iter()
+                    .map(|(plan, fields)| (PipelinedExecutor::from(plan), fields))
+                    .collect(),
+            ),
             ProjectListPlan::Limit(plan, n) => Self::Limit(Box::new((*plan).into()), n),
             ProjectListPlan::Agg(plan, AggType::Count) => {
                 Self::Agg(plan.into_iter().map(PipelinedExecutor::from).collect(), AggType::Count)
@@ -106,8 +109,8 @@ impl ProjectListExecutor {
                     })?;
                 }
             }
-            Self::List(plans, fields) => {
-                for plan in plans {
+            Self::List(plans) => {
+                for (plan, fields) in plans {
                     plan.execute(tx, params, metrics, &mut |t| {
                         n += 1;
                         let row = ProductValue::from_iter(fields.iter().map(|field| t.project(field)));

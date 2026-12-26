@@ -893,6 +893,70 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The rules of a table are alternatives, and they may join a different number of tables.
+    /// Whichever of them a row comes from, the columns that the query lists are those it names.
+    #[tokio::test]
+    async fn test_rls_rules_project_columns() -> anyhow::Result<()> {
+        let id_for_a = identity_from_u8(1);
+        let id_for_b = identity_from_u8(2);
+
+        let direct = "select * from sales where customer = :sender";
+        let joined = "select s.* from managers m join sales s on m.sales = s.sales where m.identity = :sender";
+
+        let db = TestDB::in_memory()?;
+
+        let managers_schema = [("identity", AlgebraicType::identity()), ("sales", AlgebraicType::U64)];
+        let sales_schema = [
+            ("order_id", AlgebraicType::U64),
+            ("customer", AlgebraicType::identity()),
+            ("sales", AlgebraicType::U64),
+        ];
+        let items_schema = [("order_id", AlgebraicType::U64), ("item", AlgebraicType::U64)];
+
+        let managers_table_id = db.create_table_for_test("managers", &managers_schema, &[])?;
+        let sales_table_id = db.create_table_for_test("sales", &sales_schema, &[])?;
+        let items_table_id = db.create_table_for_test("items", &items_schema, &[])?;
+
+        insert_rows(&db, managers_table_id, vec![product![id_for_a, 7u64]])?;
+        insert_rows(
+            &db,
+            sales_table_id,
+            vec![
+                product![1u64, id_for_a, 6u64],
+                product![2u64, id_for_b, 7u64],
+                product![3u64, id_for_b, 8u64],
+            ],
+        )?;
+        insert_rows(
+            &db,
+            items_table_id,
+            vec![product![1u64, 10u64], product![2u64, 20u64], product![3u64, 30u64]],
+        )?;
+        insert_rls_rules(&db, [sales_table_id, sales_table_id], [joined, direct])?;
+
+        let query = "select i.item as item, s.order_id as order_id, s.customer as customer \
+                 from items i join sales s on s.order_id = i.order_id";
+
+        // "a" is the customer of the first order, and manages the sales of the second
+        assert_query_results(
+            db.clone(),
+            query,
+            AuthCtx::new(Identity::ZERO, id_for_a),
+            [product![10u64, 1u64, id_for_a], product![20u64, 2u64, id_for_b]],
+        )
+        .await;
+        // "b" is the customer of the second and the third
+        assert_query_results(
+            db.clone(),
+            query,
+            AuthCtx::new(Identity::ZERO, id_for_b),
+            [product![20u64, 2u64, id_for_b], product![30u64, 3u64, id_for_b]],
+        )
+        .await;
+
+        Ok(())
+    }
+
     /// Test projecting columns from both tables in join
     #[tokio::test]
     async fn test_project_join() -> anyhow::Result<()> {
