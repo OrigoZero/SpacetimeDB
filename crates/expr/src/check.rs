@@ -355,6 +355,50 @@ mod tests {
         }
     }
 
+    /// An integer may be written in scientific notation, and it has at most 78 digits
+    #[test]
+    fn integers_in_scientific_notation() {
+        use crate::parse;
+        use spacetimedb_lib::{AlgebraicType, AlgebraicValue};
+
+        for (literal, value) in [
+            ("1e0", 1),
+            ("15e-1", 0),
+            ("1.5e1", 15),
+            ("1500e-2", 15),
+            ("0.0015e4", 15),
+            ("0", 0),
+            ("0.0", 0),
+            ("0e100", 0),
+            ("0e-100", 0),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            let parsed = parse(literal, &AlgebraicType::U64).ok();
+            let expected = (literal != "15e-1").then_some(AlgebraicValue::U64(value));
+            assert_eq!(parsed, expected, "{literal}");
+        }
+
+        for ty in [AlgebraicType::U64, AlgebraicType::I128, AlgebraicType::U256] {
+            assert!(parse("1e30", &ty).is_ok() == (ty != AlgebraicType::U64));
+            for literal in [
+                "1e78",
+                "-1e78",
+                "1e79",
+                "1e400",
+                "1e-1",
+                "1e-400",
+                "1e99999999999999999999",
+            ] {
+                assert!(parse(literal, &ty).is_err(), "{literal}");
+            }
+        }
+        // The largest number of 256 bits, and the one after it
+        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        assert!(parse(max, &AlgebraicType::U256).is_ok());
+        assert!(parse(&max.replace("935", "936"), &AlgebraicType::U256).is_err());
+        assert!(parse("1e77", &AlgebraicType::U256).is_ok());
+    }
+
     #[test]
     fn valid_literals_for_type() {
         let tx = SchemaViewer(module_def());

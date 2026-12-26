@@ -4,6 +4,7 @@ use anyhow::bail;
 use anyhow::Context;
 use bigdecimal::BigDecimal;
 use bigdecimal::ToPrimitive;
+use bigdecimal::Zero;
 use check::{Relvars, TypingResult};
 use errors::{DuplicateName, InvalidLiteral, InvalidOp, InvalidWildcard, UnexpectedType, Unresolved};
 use ethnum::i256;
@@ -173,6 +174,23 @@ fn op_supports_type(_op: BinOp, t: &AlgebraicType) -> bool {
         || t.is_uuid()
 }
 
+/// The largest integers, those of 256 bits, have this many decimal digits.
+const MAX_INT_DIGITS: i64 = 78;
+
+/// Parse an integer of at most [`MAX_INT_DIGITS`] digits.
+///
+/// Scientific notation states the order of magnitude of a number,
+/// and that alone tells for most numbers that they are not such an integer.
+fn parse_big_int(literal: &str) -> Option<BigDecimal> {
+    let decimal = BigDecimal::from_str(literal).ok()?;
+    if decimal.is_zero() {
+        return Some(BigDecimal::zero());
+    }
+    // The number of digits before the decimal point
+    let int_digits = (decimal.digits() as i64).saturating_sub(decimal.fractional_digit_count());
+    ((1..=MAX_INT_DIGITS).contains(&int_digits) && decimal.is_integer()).then_some(decimal)
+}
+
 /// Parse an integer literal into an [AlgebraicValue]
 fn parse_int<Int, Val, ToInt, ToVal>(
     literal: &str,
@@ -187,10 +205,8 @@ where
 {
     // Why are we using an arbitrary precision type?
     // For scientific notation as well as i256 and u256.
-    BigDecimal::from_str(literal)
-        .ok()
-        .filter(|decimal| decimal.is_integer())
-        .ok_or_else(|| anyhow!("{literal} is not an integer"))
+    parse_big_int(literal)
+        .ok_or_else(|| anyhow!("{literal} is not an integer of at most {MAX_INT_DIGITS} digits"))
         .map(|decimal| to_int(&decimal).map(|val| val.into()).map(to_val))
         .transpose()
         .ok_or_else(|| anyhow!("{literal} is out of bounds for type {}", fmt_algebraic_type(&ty)))?
