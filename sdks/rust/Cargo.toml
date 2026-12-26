@@ -63,7 +63,8 @@ serde_json.workspace = true
 rand.workspace = true
 gloo-timers = { version = "0.4", features = ["futures"], optional = true }
 anymap3 = "1.0.1"
-brotli.workspace = true
+# The decompressor alone: the SDK reads compressed messages and writes none.
+brotli-decompressor.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 futures.workspace = true

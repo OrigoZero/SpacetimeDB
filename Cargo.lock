@@ -9197,7 +9197,7 @@ version = "2.19.0"
 dependencies = [
  "anymap3",
  "base64 0.21.7",
- "brotli 3.5.0",
+ "brotli-decompressor 5.0.3",
  "bytes",
  "flate2",
  "futures",
