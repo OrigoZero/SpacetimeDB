@@ -164,8 +164,10 @@ impl ProjectPlan {
 pub enum ProjectListPlan {
     /// A plan that returns physical rows
     Name(Vec<ProjectPlan>),
-    /// A plan that returns virtual rows
-    List(Vec<PhysicalPlan>, Vec<TupleField>),
+    /// A plan that returns virtual rows.
+    /// Each physical plan comes with the fields that it projects,
+    /// for the position of a field in the tuple depends on the plan.
+    List(Vec<(PhysicalPlan, Vec<TupleField>)>),
     /// A plan that limits rows
     Limit(Box<ProjectListPlan>, u64),
     /// An aggregate function
@@ -192,9 +194,9 @@ impl ProjectListPlan {
                     .collect::<Result<_>>()?,
                 agg_type,
             )),
-            Self::List(plans, mut fields) => {
+            Self::List(plans) => {
                 let mut optimized_plans = Vec::with_capacity(plans.len());
-                for plan in plans {
+                for (plan, mut fields) in plans {
                     // Collect the names of the relvars
                     let labels = fields.iter().map(|field| field.label).collect();
                     // Optimize each plan
@@ -203,9 +205,9 @@ impl ProjectListPlan {
                     for TupleField { label, label_pos, .. } in &mut fields {
                         *label_pos = optimized_plan.position(label);
                     }
-                    optimized_plans.push(optimized_plan);
+                    optimized_plans.push((optimized_plan, fields));
                 }
-                Ok(Self::List(optimized_plans, fields))
+                Ok(Self::List(optimized_plans))
             }
         }
     }
@@ -213,7 +215,8 @@ impl ProjectListPlan {
     /// Returns an iterator over the underlying physical plans
     pub fn plan_iter(&self) -> impl Iterator<Item = &PhysicalPlan> + '_ {
         match self {
-            Self::List(plans, _) | Self::Agg(plans, _) => Either::Left(plans.iter()),
+            Self::List(plans) => Either::Left(Either::Left(plans.iter().map(|(plan, _)| plan))),
+            Self::Agg(plans, _) => Either::Left(Either::Right(plans.iter())),
             Self::Name(plans) => Either::Right(plans.iter().map(|plan| plan.physical_plan())),
             Self::Limit(plan, _) => plan.plan_iter(),
         }
@@ -238,7 +241,7 @@ impl ProjectListPlan {
         match self {
             Self::Limit(plan, _) => plan.reads_from_view(anonymous),
             Self::Name(plans) => plans.iter().any(|plan| plan.reads_from_view(anonymous)),
-            Self::List(plans, ..) | Self::Agg(plans, ..) => plans.iter().any(|plan| plan.reads_from_view(anonymous)),
+            Self::List(..) | Self::Agg(..) => self.plan_iter().any(|plan| plan.reads_from_view(anonymous)),
         }
     }
 
@@ -247,7 +250,7 @@ impl ProjectListPlan {
         match self {
             Self::Limit(plan, _) => plan.reads_from_event_table(),
             Self::Name(plans) => plans.iter().any(|plan| plan.reads_from_event_table()),
-            Self::List(plans, ..) | Self::Agg(plans, ..) => plans.iter().any(|plan| plan.reads_from_event_table()),
+            Self::List(..) | Self::Agg(..) => self.plan_iter().any(|plan| plan.reads_from_event_table()),
         }
     }
 }

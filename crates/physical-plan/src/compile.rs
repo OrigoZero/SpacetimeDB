@@ -35,13 +35,17 @@ fn compile_project_list(var: &mut impl VarLabel, expr: ProjectList) -> ProjectLi
         ProjectList::Agg(expr, agg, ..) => {
             ProjectListPlan::Agg(expr.into_iter().map(|expr| compile_rel_expr(var, expr)).collect(), agg)
         }
-        ProjectList::List(proj, fields) => ProjectListPlan::List(
-            proj.into_iter().map(|proj| compile_rel_expr(var, proj)).collect(),
-            fields
+        ProjectList::List(proj, fields) => {
+            let fields = fields
                 .into_iter()
                 .map(|(_, expr)| compile_field_project(var, expr))
-                .collect(),
-        ),
+                .collect::<Vec<_>>();
+            ProjectListPlan::List(
+                proj.into_iter()
+                    .map(|proj| (compile_rel_expr(var, proj), fields.clone()))
+                    .collect(),
+            )
+        }
     }
 }
 
