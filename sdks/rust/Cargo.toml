@@ -9,7 +9,11 @@ rust-version.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["native-tls"]
+default = ["native-tls", "file-transfers"]
+# Uploading and downloading a database's files (`Files::upload`,
+# `Files::download`) over an HTTP client each native connection holds. Without
+# it a connection builds the files' URLs and holds no HTTP client.
+file-transfers = ["dep:reqwest"]
 # The TLS backend of a native connection's WebSocket (`wss://`). A browser
 # connection uses the browser's own and reads none of these.
 #
@@ -87,7 +91,7 @@ tokio.workspace = true
 # The workspace's version, without the workspace's `native-tls` feature: the
 # TLS backend is this crate's `native-tls` / `rustls-tls*` features.
 tokio-tungstenite = { version = "0.27.0", features = ["url"] }
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 # native-tls 0.2.17 fails to compile with Rust 1.93.0 due non-exhaustive
 # matching in upstream code. Pin until upstream ships a compatible release.
 native-tls = { version = "=0.2.14", optional = true }

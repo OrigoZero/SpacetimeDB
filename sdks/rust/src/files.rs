@@ -29,13 +29,14 @@ pub use url::Url;
 /// Get one with `DbConnection::files`. It's cheap to clone, and it authenticates as the connection
 /// does, including with the token the server issued if the connection was anonymous.
 ///
-/// Browsers can build URLs, but uploading and downloading aren't supported there yet.
+/// Browsers can build URLs, but uploading and downloading aren't supported there yet, and a native
+/// build uploads and downloads with the `file-transfers` feature.
 #[derive(Clone)]
 pub struct Files {
     /// `http(s)://host/v1/database/:name_or_identity/files`.
     base: Arc<str>,
     token: SharedCell<Option<String>>,
-    #[cfg(not(feature = "browser"))]
+    #[cfg(all(not(feature = "browser"), feature = "file-transfers"))]
     client: reqwest::Client,
 }
 
@@ -154,7 +155,7 @@ impl Files {
         Ok(Self {
             base: base.into(),
             token: Arc::new(StdMutex::new(token)),
-            #[cfg(not(feature = "browser"))]
+            #[cfg(all(not(feature = "browser"), feature = "file-transfers"))]
             client: reqwest::Client::new(),
         })
     }
@@ -197,7 +198,7 @@ impl Files {
 }
 
 /// Requests over HTTP, which browsers don't support yet.
-#[cfg(not(feature = "browser"))]
+#[cfg(all(not(feature = "browser"), feature = "file-transfers"))]
 mod native {
     use super::*;
     use futures::TryStreamExt as _;
@@ -503,7 +504,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "browser"))]
+    #[cfg(all(not(feature = "browser"), feature = "file-transfers"))]
     #[test]
     fn partial_responses_must_serve_the_requested_range() {
         let check = |content_range, requested| native::check_content_range(content_range, &requested).is_ok();
