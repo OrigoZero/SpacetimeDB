@@ -127,13 +127,9 @@
 //!     ;
 //! ```
 
-use sqlparser::{
-    ast::{
-        Assignment, Expr, GroupByExpr, ObjectName, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins,
-        Value, Values,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
+use sqlparser::ast::{
+    Assignment, Expr, GroupByExpr, ObjectName, Query, Select, SetExpr, Statement, TableFactor, TableWithJoins, Value,
+    Values,
 };
 
 use crate::ast::{
@@ -142,13 +138,13 @@ use crate::ast::{
 };
 
 use super::{
-    errors::SqlUnsupported, parse_expr_opt, parse_ident, parse_literal_expr, parse_parts, parse_projection, RelParser,
-    SqlParseResult,
+    bounds::parse_statements, errors::SqlUnsupported, parse_expr_opt, parse_ident, parse_literal_expr, parse_parts,
+    parse_projection, RelParser, SqlParseResult,
 };
 
 /// Parse a SQL string
 pub fn parse_sql(sql: &str) -> SqlParseResult<SqlAst> {
-    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
+    let mut stmts = parse_statements(sql)?;
     if stmts.len() > 1 {
         return Err(SqlUnsupported::MultiStatement.into());
     }

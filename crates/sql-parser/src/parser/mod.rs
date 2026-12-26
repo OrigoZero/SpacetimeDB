@@ -9,6 +9,7 @@ use crate::ast::{
     BinOp, LogOp, Parameter, Project, ProjectElem, ProjectExpr, SqlExpr, SqlFrom, SqlIdent, SqlJoin, SqlLiteral,
 };
 
+mod bounds;
 pub mod errors;
 pub mod recursion;
 pub mod sql;
