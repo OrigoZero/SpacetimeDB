@@ -53,22 +53,19 @@
 //!     ;
 //! ```
 
-use sqlparser::{
-    ast::{GroupByExpr, Query, Select, SetExpr, Statement},
-    dialect::PostgreSqlDialect,
-    parser::Parser,
-};
+use sqlparser::ast::{GroupByExpr, Query, Select, SetExpr, Statement};
 
 use crate::ast::sub::SqlSelect;
 
 use super::{
+    bounds::parse_statements,
     errors::{SqlUnsupported, SubscriptionUnsupported},
     parse_expr_opt, parse_projection, RelParser, SqlParseResult,
 };
 
 /// Parse a SQL string
 pub fn parse_subscription(sql: &str) -> SqlParseResult<SqlSelect> {
-    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql)?;
+    let mut stmts = parse_statements(sql)?;
     match stmts.len() {
         0 => Err(SqlUnsupported::Empty.into()),
         1 => parse_statement(stmts.swap_remove(0))
