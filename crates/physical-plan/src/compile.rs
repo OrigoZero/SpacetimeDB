@@ -5,11 +5,11 @@ use crate::plan::{
     HashJoin, Label, PhysicalExpr, PhysicalPlan, ProjectListPlan, ProjectPlan, Semi, TableScan, TupleField,
 };
 use spacetimedb_data_structures::map::HashMap;
-use spacetimedb_expr::expr::{Expr, FieldProject, LeftDeepJoin, ProjectList, ProjectName, RelExpr, Relvar};
+use spacetimedb_expr::expr::{Expr, FieldProject, LeftDeepJoin, ProjectList, ProjectName, RelExpr, Relvar, RelvarName};
 use spacetimedb_expr::statement::DML;
 
 pub trait VarLabel {
-    fn label(&mut self, name: &str) -> Label;
+    fn label(&mut self, name: &RelvarName) -> Label;
 }
 
 fn compile_expr(expr: Expr, var: &mut impl VarLabel) -> PhysicalExpr {
@@ -63,7 +63,7 @@ fn compile_field_project(var: &mut impl VarLabel, expr: FieldProject) -> TupleFi
 fn compile_rel_expr(var: &mut impl VarLabel, ast: RelExpr) -> PhysicalPlan {
     match ast {
         RelExpr::RelVar(Relvar { schema, alias, delta }) => {
-            let label = var.label(alias.as_ref());
+            let label = var.label(&alias);
             let schema = schema.inner();
             PhysicalPlan::TableScan(
                 TableScan {
@@ -104,12 +104,12 @@ fn compile_rel_expr(var: &mut impl VarLabel, ast: RelExpr) -> PhysicalPlan {
                     var.label(&rhs_alias),
                 )),
                 lhs_field: TupleField {
-                    label: var.label(u.as_ref()),
+                    label: var.label(&u),
                     label_pos: None,
                     field_pos: a,
                 },
                 rhs_field: TupleField {
-                    label: var.label(v.as_ref()),
+                    label: var.label(&v),
                     label_pos: None,
                     field_pos: b,
                 },
@@ -147,16 +147,16 @@ fn compile_rel_expr(var: &mut impl VarLabel, ast: RelExpr) -> PhysicalPlan {
 #[derive(Default)]
 struct NamesToIds {
     next_id: usize,
-    map: HashMap<String, usize>,
+    map: HashMap<RelvarName, usize>,
 }
 
 impl VarLabel for NamesToIds {
-    fn label(&mut self, name: &str) -> Label {
+    fn label(&mut self, name: &RelvarName) -> Label {
         if let Some(id) = self.map.get(name) {
             return Label(*id);
         }
         self.next_id += 1;
-        self.map.insert(name.to_owned(), self.next_id);
+        self.map.insert(name.clone(), self.next_id);
         self.next_id.into()
     }
 }

@@ -56,7 +56,7 @@ pub(crate) fn type_proj(input: RelExpr, proj: ast::Project, vars: &Relvars) -> T
         ast::Project::Star(None) if input.nfields() > 1 => Err(InvalidWildcard::Join.into()),
         ast::Project::Star(None) => Ok(ProjectList::Name(vec![ProjectName::None(input)])),
         ast::Project::Star(Some(SqlIdent(var))) if input.has_field(&var) => {
-            Ok(ProjectList::Name(vec![ProjectName::Some(input, var)]))
+            Ok(ProjectList::Name(vec![ProjectName::Some(input, var.into())]))
         }
         ast::Project::Star(Some(SqlIdent(var))) => Err(Unresolved::var(&var).into()),
         ast::Project::Count(SqlIdent(alias)) => {
@@ -121,7 +121,7 @@ fn _type_expr(vars: &Relvars, expr: SqlExpr, expected: Option<&AlgebraicType>, d
             }
 
             Ok(Expr::Field(FieldProject {
-                table,
+                table: table.into(),
                 field: col_pos.idx(),
                 ty: col_type.clone(),
             }))

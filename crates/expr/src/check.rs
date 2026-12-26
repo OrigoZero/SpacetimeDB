@@ -65,7 +65,7 @@ pub trait TypeChecker {
                 vars.insert(alias.clone(), schema.clone());
                 Ok(RelExpr::RelVar(Relvar {
                     schema,
-                    alias,
+                    alias: alias.into(),
                     delta: None,
                 }))
             }
@@ -74,7 +74,7 @@ pub trait TypeChecker {
                 vars.insert(alias.clone(), schema.clone());
                 let mut join = RelExpr::RelVar(Relvar {
                     schema,
-                    alias,
+                    alias: alias.into(),
                     delta: None,
                 });
 
@@ -92,11 +92,11 @@ pub trait TypeChecker {
                     let lhs = Box::new(join);
                     let rhs = Relvar {
                         schema: Self::type_relvar(tx, &name)?,
-                        alias,
+                        alias: alias.clone().into(),
                         delta: None,
                     };
 
-                    vars.insert(rhs.alias.clone(), rhs.schema.clone());
+                    vars.insert(alias, rhs.schema.clone());
 
                     if let Some(on) = on {
                         if let Expr::BinOp(BinOp::Eq, a, b) = type_expr(vars, on, Some(&AlgebraicType::Bool))?
