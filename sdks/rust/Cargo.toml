@@ -57,7 +57,8 @@ spacetimedb-schema.workspace = true
 thiserror.workspace = true
 anymap3 = "1.0.1"
 base64.workspace = true
-brotli.workspace = true
+# The decompressor alone: the SDK reads compressed messages and writes none.
+brotli-decompressor.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 futures.workspace = true
