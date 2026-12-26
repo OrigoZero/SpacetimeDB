@@ -420,14 +420,19 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         }
     }
 
+    /// Hand `message` to the WebSocket loop.
+    ///
+    /// A loop whose socket has ended takes no more messages, and the reason it
+    /// ended is on its way through `recv`. The message is dropped then, and the
+    /// connection ends once `recv` delivers that reason, so `on_disconnect`
+    /// receives it; what waits on the message is answered at that end.
     fn send_message(&self, message: ws::v2::ClientMessage) -> crate::Result<()> {
-        self.send_chan
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or(crate::Error::Disconnected)?
-            .unbounded_send(message)
-            .map_err(|_| crate::Error::Disconnected)
+        let send_chan = self.send_chan.lock().unwrap();
+        let sender = send_chan.as_ref().ok_or(crate::Error::Disconnected)?;
+        if sender.unbounded_send(message).is_err() {
+            self.debug_log(|out| writeln!(out, "`send_message`: the socket had ended before the message was sent"));
+        }
+        Ok(())
     }
 
     fn apply_replay(&self, batch: ws::v2::SubscribeBatchApplied) -> crate::Result<()> {
@@ -1063,7 +1068,7 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
     }
 
     /// Whether the connection has reached its terminal state. By then
-    /// `end_connection` has handed the terminal error to `on_disconnect` or
+    /// [`Self::connection_lost`] has handed the terminal error to `on_disconnect` or
     /// `on_connect_error`, so a loop advancing the connection stops on it.
     fn has_ended(&self) -> bool {
         self.inner.lock().unwrap().connection_lifecycle == ConnectionLifecycle::Ended
