@@ -173,6 +173,7 @@ bigdecimal = "0.4.7"
 bitflags = "2.3.3"
 blake3 = "1.5.1"
 brotli = "3.5"
+brotli-decompressor = { version = "5.0", default-features = false, features = ["std"] }
 byte-unit = "4.0.18"
 bytemuck = { version = "1.16.2", features = ["must_cast"] }
 bytes = "1.10.1"
