@@ -10,6 +10,7 @@ use bytes::Bytes;
 use core::hash::Hash;
 use futures_channel::mpsc;
 use spacetimedb_data_structures::map::{hash_map::Entry, HashCollectionExt, HashMap};
+use spacetimedb_lib::{bsatn, de::DeserializeOwned};
 use std::any::Any;
 use std::fmt::Debug;
 use std::fs::File;
@@ -47,7 +48,10 @@ static HELD_BY_TABLE: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mu
 /// rows' bytes and their decoded values (counted at their bytes' length), the
 /// slots holding them, and each unique index's reference to every row.
 pub fn held_by_table() -> Vec<(&'static str, u64)> {
-    HELD_BY_TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    HELD_BY_TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn publish_held(table_name: &'static str, held: u64) {
@@ -55,6 +59,171 @@ fn publish_held(table_name: &'static str, held: u64) {
     match tables.iter_mut().find(|(name, _)| *name == table_name) {
         Some(entry) => entry.1 = held,
         None => tables.push((table_name, held)),
+    }
+}
+
+/// Where a table's rows stand when they do not stand in memory: bytes by a
+/// text key, kept in the order of the keys.
+///
+/// A store answers for what it was given. One that loses a value answers as if
+/// the row were not there, and the cache then no longer mirrors the server,
+/// which ends the connection.
+pub trait RowStore: Send + Sync {
+    fn get(&self, key: &str) -> Option<Vec<u8>>;
+    fn put(&mut self, key: &str, value: &[u8]);
+    fn remove(&mut self, key: &str);
+    /// Hand `each` every value whose key comes after `after`, with its key, in
+    /// key order, until it answers `false`.
+    fn each_after(&self, after: Option<&str>, each: &mut dyn FnMut(&str, &[u8]) -> bool);
+    /// The store as it stands now, which later changes do not reach.
+    fn snapshot(&self) -> Box<dyn RowStore>;
+    /// What the store holds in memory, in bytes.
+    fn held_bytes(&self) -> u64;
+}
+
+/// Answers the store a table's rows go to, or `None` for a table whose rows
+/// stay in memory.
+type RowStoreFor = fn(&'static str) -> Option<Box<dyn RowStore>>;
+
+static ROW_STORE: std::sync::OnceLock<RowStoreFor> = std::sync::OnceLock::new();
+
+/// Have `store_for` say, by table name, which tables of the process keep their
+/// rows in a store of the caller's. It is asked as a connection registers its
+/// tables, and what it answers holds for a table with one unique column, which
+/// its rows are kept by; every other table keeps its rows in memory. The first
+/// one set stays; answers whether this one was set.
+pub fn set_row_store(store_for: RowStoreFor) -> bool {
+    ROW_STORE.set(store_for).is_ok()
+}
+
+/// The rows of a table in a [`RowStore`], by the table's unique column.
+///
+/// A key's value is every row the server holds under it with how many queries
+/// each is live for. That is one row, but for the moment inside an update when
+/// the row's next version is in and the one before is not out yet.
+struct StoredRows<Row> {
+    store: Box<dyn RowStore>,
+    column: &'static str,
+    key_of: Box<dyn Fn(&Row) -> String + Send + Sync>,
+    key_of_column: Box<dyn Fn(&dyn Any) -> String + Send + Sync>,
+    decode: fn(&[u8]) -> Option<Row>,
+    /// How many rows it holds.
+    len: usize,
+}
+
+/// The rows a store's value holds: each one's reference count and its bytes.
+fn stored_versions(mut value: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut versions = Vec::new();
+    while let Some((head, rest)) = value.split_first_chunk::<8>() {
+        let count = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let Some((row, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        versions.push((count, row));
+        value = rest;
+    }
+    versions
+}
+
+/// The value [`stored_versions`] reads `versions` from.
+fn stored_value(versions: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(versions.iter().map(|(_, row)| row.len() + 8).sum());
+    for (count, row) in versions {
+        value.extend_from_slice(&count.to_le_bytes());
+        value.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        value.extend_from_slice(row);
+    }
+    value
+}
+
+impl<Row> StoredRows<Row> {
+    fn find(&self, key: &str) -> Option<Row> {
+        let value = self.store.get(key)?;
+        stored_versions(&value).last().and_then(|(_, row)| (self.decode)(row))
+    }
+
+    fn write(&mut self, key: &str, versions: &[(u32, &[u8])]) {
+        if versions.is_empty() {
+            self.store.remove(key);
+        } else {
+            self.store.put(key, &stored_value(versions));
+        }
+    }
+
+    /// Every row as the store stands now.
+    fn rows(&self) -> StoredIter<Row> {
+        StoredIter {
+            store: self.store.snapshot(),
+            decode: self.decode,
+            after: None,
+            page: Vec::new().into_iter(),
+        }
+    }
+}
+
+/// How many keys [`StoredIter`] reads at once.
+const STORED_PAGE: usize = 256;
+
+/// The rows of a store, a page in memory at a time.
+struct StoredIter<Row> {
+    store: Box<dyn RowStore>,
+    decode: fn(&[u8]) -> Option<Row>,
+    after: Option<String>,
+    page: std::vec::IntoIter<Row>,
+}
+
+impl<Row> Iterator for StoredIter<Row> {
+    type Item = Row;
+
+    fn next(&mut self) -> Option<Row> {
+        loop {
+            if let Some(row) = self.page.next() {
+                return Some(row);
+            }
+            let (mut rows, mut keys, mut last) = (Vec::new(), 0, None);
+            self.store.each_after(self.after.as_deref(), &mut |key, value| {
+                rows.extend(
+                    stored_versions(value)
+                        .into_iter()
+                        .filter_map(|(_, row)| (self.decode)(row)),
+                );
+                keys += 1;
+                if keys == STORED_PAGE {
+                    last = Some(key.to_owned());
+                }
+                keys < STORED_PAGE
+            });
+            if keys == 0 {
+                return None;
+            }
+            self.page = rows.into_iter();
+            match last {
+                Some(last) => self.after = Some(last),
+                // The page was the last one.
+                None => {
+                    self.store = Box::new(NoRows);
+                }
+            }
+        }
+    }
+}
+
+/// A store with nothing in it.
+struct NoRows;
+
+impl RowStore for NoRows {
+    fn get(&self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn put(&mut self, _: &str, _: &[u8]) {}
+    fn remove(&mut self, _: &str) {}
+    fn each_after(&self, _: Option<&str>, _: &mut dyn FnMut(&str, &[u8]) -> bool) {}
+    fn snapshot(&self) -> Box<dyn RowStore> {
+        Box::new(NoRows)
+    }
+    fn held_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -85,6 +254,14 @@ pub struct TableCache<Row> {
 
     /// What the rows hold ([`Self::held_bytes`]).
     held: u64,
+
+    /// The store the rows are to stand in, until the unique column they are
+    /// kept by is known.
+    store: Option<Box<dyn RowStore>>,
+
+    /// The rows, where they stand in a store: `entries` and the unique indices
+    /// then hold none.
+    stored: Option<StoredRows<Row>>,
 }
 
 /// Stores an entry of the typed row value together with its ref count in the table cache.
@@ -111,12 +288,14 @@ pub(crate) struct RowEntry<Row> {
 
 // Can't derive this because the `Row` generic messes us up.
 impl<Row> TableCache<Row> {
-    fn new(extra_logging: Option<SharedCell<File>>) -> Self {
+    fn new(extra_logging: Option<SharedCell<File>>, store: Option<Box<dyn RowStore>>) -> Self {
         Self {
             entries: Default::default(),
             unique_indices: Default::default(),
             extra_logging,
             held: 0,
+            store,
+            stored: None,
         }
     }
 
@@ -124,7 +303,14 @@ impl<Row> TableCache<Row> {
     /// (counted at its bytes' length, which is what its strings and arrays
     /// hold), the slot holding them, and each unique index's reference to the row.
     pub fn held_bytes(&self) -> u64 {
-        self.held
+        self.stored
+            .as_ref()
+            .map_or(self.held, |stored| stored.store.held_bytes())
+    }
+
+    /// How many rows it holds.
+    fn len(&self) -> usize {
+        self.stored.as_ref().map_or(self.entries.len(), |stored| stored.len)
     }
 
     /// What one row of `bsatn_len` bytes holds in this cache.
@@ -351,6 +537,10 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         diff: &'r TableUpdate<Row>,
         mismatches: &mut Vec<String>,
     ) -> TableAppliedDiff<'r, Row> {
+        if let Some(stored) = &mut self.stored {
+            return stored.apply_diff(diff, mismatches);
+        }
+
         // Apply all inserts and collect all `ref_count: 0 -> 1` events.
         // Inserts are applied before deletes so that a delete and an insert
         // of one row in one diff cancel out, and to avoid duplicate index
@@ -380,7 +570,9 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
             }
             for bsatn in insert_events.keys() {
                 // An insert event names a row the table took in this diff.
-                let Some(entry) = self.entries.get(*bsatn) else { continue };
+                let Some(entry) = self.entries.get(*bsatn) else {
+                    continue;
+                };
                 if let Err(key) = index.add_row(Arc::clone(&entry.row)) {
                     mismatches.push(format!(
                         "the server inserted a row whose `{name}` the cache already holds under another row: {}",
@@ -398,24 +590,28 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
         }
     }
 
-    fn find_by_unique_index<'this>(
-        &'this self,
-        unique_index_name: &'static str,
-        key: &'_ dyn std::any::Any,
-    ) -> Option<&'this Row> {
+    fn find_by_unique_index(&self, unique_index_name: &'static str, key: &'_ dyn std::any::Any) -> Option<Row> {
+        if let Some(stored) = &self.stored {
+            assert!(
+                stored.column == unique_index_name,
+                "No such unique index: {unique_index_name}"
+            );
+            return stored.find(&(stored.key_of_column)(key));
+        }
         let index = self
             .unique_indices
             .get(unique_index_name)
             .unwrap_or_else(|| panic!("No such unique index: {unique_index_name}"));
-        index.find_row(key)
+        index.find_row(key).cloned()
     }
 
     /// Called by the codegen when initializing the client cache during [`crate::DbConnectionBuilder::build`].
     pub fn add_unique_constraint<Col>(&mut self, unique_index_name: &'static str, get_unique_col: fn(&Row) -> &Col)
     where
         Col: Any + Clone + std::hash::Hash + Eq + Send + Sync + std::fmt::Debug + 'static,
+        Row: DeserializeOwned,
     {
-        assert!(self.entries.is_empty(), "Cannot add a unique constraint to a populated table; constraints should only be added during initialization, before subscribing to any rows.");
+        assert!(self.len() == 0, "Cannot add a unique constraint to a populated table; constraints should only be added during initialization, before subscribing to any rows.");
         if self
             .unique_indices
             .insert(
@@ -428,6 +624,84 @@ impl<Row: Clone + Debug + Send + Sync + 'static> TableCache<Row> {
             .is_some()
         {
             panic!("Duplicate unique constraint name {unique_index_name}");
+        }
+        // A store keeps rows by one column. A table with more keeps them here.
+        self.stored = self.store.take().map(|store| StoredRows {
+            store,
+            column: unique_index_name,
+            key_of: Box::new(move |row| format!("{:?}", get_unique_col(row))),
+            key_of_column: Box::new(|key| {
+                format!(
+                    "{:?}",
+                    key.downcast_ref::<Col>()
+                        .expect("a unique column is looked up by its own type")
+                )
+            }),
+            decode: |bytes| bsatn::from_slice(bytes).ok(),
+            len: 0,
+        });
+    }
+}
+
+impl<Row: Debug> StoredRows<Row> {
+    /// [`TableCache::apply_diff`] for rows in a store, with the same events
+    /// and the same mismatches.
+    fn apply_diff<'r>(
+        &mut self,
+        diff: &'r TableUpdate<Row>,
+        mismatches: &mut Vec<String>,
+    ) -> TableAppliedDiff<'r, Row> {
+        let (mut inserts, mut deletes) = (RowEventMap::default(), RowEventMap::default());
+        for insert in &diff.inserts {
+            let key = (self.key_of)(&insert.row);
+            let value = self.store.get(&key).unwrap_or_default();
+            let mut versions = stored_versions(&value);
+            match versions.iter_mut().find(|(_, row)| *row == &*insert.bsatn) {
+                Some((count, _)) => *count += 1,
+                None => {
+                    versions.push((1, &insert.bsatn));
+                    self.len += 1;
+                    inserts.insert(&*insert.bsatn, &insert.row);
+                }
+            }
+            self.write(&key, &versions);
+        }
+        for delete in &diff.deletes {
+            let key = (self.key_of)(&delete.row);
+            let value = self.store.get(&key).unwrap_or_default();
+            let mut versions = stored_versions(&value);
+            let Some(at) = versions.iter().position(|(_, row)| *row == &*delete.bsatn) else {
+                mismatches.push(format!(
+                    "the server deleted a row the cache does not hold: {}",
+                    abbreviated(&format!("{:?}", delete.row))
+                ));
+                continue;
+            };
+            versions[at].0 -= 1;
+            if versions[at].0 == 0 {
+                versions.remove(at);
+                self.len -= 1;
+                deletes.insert(&*delete.bsatn, &delete.row);
+                inserts.remove(&*delete.bsatn);
+            }
+            self.write(&key, &versions);
+        }
+        for row in inserts.values() {
+            let key = (self.key_of)(row);
+            let value = self.store.get(&key).unwrap_or_default();
+            if stored_versions(&value).len() > 1 {
+                mismatches.push(format!(
+                    "the server inserted a row whose `{}` the cache already holds under another row: {}",
+                    self.column,
+                    abbreviated(&key)
+                ));
+            }
+        }
+        TableAppliedDiff {
+            deletes,
+            inserts,
+            update_deletes: Vec::new(),
+            update_inserts: Vec::new(),
         }
     }
 }
@@ -467,7 +741,11 @@ pub(crate) struct CacheMismatch {
 
 impl std::fmt::Display for CacheMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the client cache no longer mirrors the server's rows: {}", self.first)?;
+        write!(
+            f,
+            "the client cache no longer mirrors the server's rows: {}",
+            self.first
+        )?;
         if self.count > 1 {
             write!(f, " (and {} more changes it could not apply)", self.count - 1)?;
         }
@@ -532,7 +810,17 @@ impl<M: SpacetimeModule> ClientCache<M> {
                 use spacetimedb_client_api_messages::websocket::{common::RowSizeHint, v2};
                 let mut bytes = Vec::new();
                 let mut offsets = Vec::new();
-                if let Some(table) = cache.get_table::<Row>(name) {
+                if let Some(stored) = cache.get_table::<Row>(name).and_then(|table| table.stored.as_ref()) {
+                    stored.store.each_after(None, &mut |_, value| {
+                        for (count, bsatn) in stored_versions(value) {
+                            for _ in 0..count {
+                                offsets.push(bytes.len() as u64);
+                                bytes.extend_from_slice(bsatn);
+                            }
+                        }
+                        true
+                    });
+                } else if let Some(table) = cache.get_table::<Row>(name) {
                     for (bsatn, entry) in &table.entries {
                         for _ in 0..entry.ref_count {
                             offsets.push(bytes.len() as u64);
@@ -553,7 +841,12 @@ impl<M: SpacetimeModule> ClientCache<M> {
             .entry::<HashMap<&'static str, TableCache<Row>>>()
             .or_default()
             .entry(table_name)
-            .or_insert_with(|| TableCache::new(self.extra_logging.clone()))
+            .or_insert_with(|| {
+                TableCache::new(
+                    self.extra_logging.clone(),
+                    ROW_STORE.get().and_then(|store_for| store_for(table_name)),
+                )
+            })
     }
 
     /// Apply all the mutations in `diff`
@@ -571,7 +864,7 @@ impl<M: SpacetimeModule> ClientCache<M> {
 
         let mut mismatches = Vec::new();
         let applied = table.apply_diff(diff, &mut mismatches);
-        publish_held(table_name, table.held);
+        publish_held(table_name, table.held_bytes());
         if let Some(first) = mismatches.first() {
             let mismatch = self.mismatch.get_or_insert_with(|| CacheMismatch {
                 first: format!("in `{table_name}`, {first}"),
@@ -624,13 +917,16 @@ impl<Row: InModule + Send + Sync + Clone + 'static> TableHandle<Row> {
 
     /// Called by the autogenerated implementation of the [`crate::Table`] method of the same name.
     pub fn count(&self) -> u64 {
-        self.with_table_cache(|table| table.entries.len() as u64)
+        self.with_table_cache(|table| table.len() as u64)
     }
 
     /// Called by the autogenerated implementation of the [`crate::Table`] method of the same name.
     pub fn iter(&self) -> impl Iterator<Item = Row> + use<Row> {
-        self.with_table_cache(|table| table.entries.values().map(|e| Row::clone(&e.row)).collect::<Vec<_>>())
-            .into_iter()
+        let (held, stored) = self.with_table_cache(|table| {
+            let held: Vec<Row> = table.entries.values().map(|e| Row::clone(&e.row)).collect();
+            (held, table.stored.as_ref().map(StoredRows::rows))
+        });
+        held.into_iter().chain(stored.into_iter().flatten())
     }
 
     /// See [`DbContextImpl::queue_mutation`].
@@ -746,7 +1042,7 @@ impl<
 {
     pub fn find(&self, col_val: &Col) -> Option<Row> {
         self.table_handle
-            .with_table_cache(|table| table.find_by_unique_index(self.unique_index_name, col_val).cloned())
+            .with_table_cache(|table| table.find_by_unique_index(self.unique_index_name, col_val))
     }
 }
 
@@ -817,29 +1113,56 @@ mod held_tests {
     use super::*;
 
     fn row(bytes: &[u8], value: u32) -> WithBsatn<u32> {
-        WithBsatn { bsatn: Bytes::copy_from_slice(bytes), row: value }
+        WithBsatn {
+            bsatn: Bytes::copy_from_slice(bytes),
+            row: value,
+        }
     }
 
     #[test]
     fn what_a_table_holds_follows_its_rows() {
-        let mut table: TableCache<u32> = TableCache::new(None);
+        let mut table: TableCache<u32> = TableCache::new(None, None);
         let a = row(&[1; 100], 1);
         let b = row(&[2; 10], 2);
-        table.apply_diff(&TableUpdate { inserts: vec![a, b], deletes: Vec::new() }, &mut Vec::new());
+        table.apply_diff(
+            &TableUpdate {
+                inserts: vec![a, b],
+                deletes: Vec::new(),
+            },
+            &mut Vec::new(),
+        );
         let both = table.held_bytes();
         assert!(both >= 2 * 110, "each row's bytes and its decoded value: {both}");
 
         // A row inserted again is one entry with a second reference: it holds
         // nothing more.
-        table.apply_diff(&TableUpdate { inserts: vec![row(&[2; 10], 2)], deletes: Vec::new() }, &mut Vec::new());
+        table.apply_diff(
+            &TableUpdate {
+                inserts: vec![row(&[2; 10], 2)],
+                deletes: Vec::new(),
+            },
+            &mut Vec::new(),
+        );
         assert_eq!(table.held_bytes(), both);
 
-        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: vec![row(&[1; 100], 1)] }, &mut Vec::new());
+        table.apply_diff(
+            &TableUpdate {
+                inserts: Vec::new(),
+                deletes: vec![row(&[1; 100], 1)],
+            },
+            &mut Vec::new(),
+        );
         let one = table.held_bytes();
         assert!(one < both && one >= 20, "the deleted row gives its bytes back: {one}");
 
         let both_copies = vec![row(&[2; 10], 2), row(&[2; 10], 2)];
-        table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: both_copies }, &mut Vec::new());
+        table.apply_diff(
+            &TableUpdate {
+                inserts: Vec::new(),
+                deletes: both_copies,
+            },
+            &mut Vec::new(),
+        );
         assert_eq!(table.held_bytes(), 0);
     }
 
@@ -847,19 +1170,36 @@ mod held_tests {
     /// through each of them until it is deleted.
     #[test]
     fn a_unique_index_shares_the_tables_row() {
-        let mut table: TableCache<(u32, u32)> = TableCache::new(None);
+        let mut table: TableCache<(u32, u32)> = TableCache::new(None, None);
         table.add_unique_constraint::<u32>("a", |row| &row.0);
         table.add_unique_constraint::<u32>("b", |row| &row.1);
-        let both = || vec![WithBsatn { bsatn: Bytes::from_static(&[1, 2]), row: (1, 2) }];
+        let both = || {
+            vec![WithBsatn {
+                bsatn: Bytes::from_static(&[1, 2]),
+                row: (1, 2),
+            }]
+        };
         for _ in 0..2 {
             let mut mismatches = Vec::new();
-            table.apply_diff(&TableUpdate { inserts: both(), deletes: Vec::new() }, &mut mismatches);
+            table.apply_diff(
+                &TableUpdate {
+                    inserts: both(),
+                    deletes: Vec::new(),
+                },
+                &mut mismatches,
+            );
             let held = Arc::clone(&table.entries.values().next().unwrap().row);
             assert_eq!(Arc::strong_count(&held), 4, "the table, two indexes and this test");
-            assert!(std::ptr::eq(table.find_by_unique_index("a", &1u32).unwrap(), &*held));
-            assert!(std::ptr::eq(table.find_by_unique_index("b", &2u32).unwrap(), &*held));
+            assert_eq!(table.find_by_unique_index("a", &1u32).as_ref(), Some(&*held));
+            assert_eq!(table.find_by_unique_index("b", &2u32).as_ref(), Some(&*held));
 
-            table.apply_diff(&TableUpdate { inserts: Vec::new(), deletes: both() }, &mut mismatches);
+            table.apply_diff(
+                &TableUpdate {
+                    inserts: Vec::new(),
+                    deletes: both(),
+                },
+                &mut mismatches,
+            );
             assert_eq!(Arc::strong_count(&held), 1, "a deleted row is let go everywhere");
             assert_eq!(table.find_by_unique_index("a", &1u32), None);
             assert!(mismatches.is_empty(), "{mismatches:?}");
@@ -872,7 +1212,10 @@ mod mismatch_tests {
     use super::*;
 
     fn row(bytes: &[u8], value: u32) -> WithBsatn<u32> {
-        WithBsatn { bsatn: Bytes::copy_from_slice(bytes), row: value }
+        WithBsatn {
+            bsatn: Bytes::copy_from_slice(bytes),
+            row: value,
+        }
     }
 
     fn held(table: &TableCache<u32>) -> Vec<u32> {
@@ -885,15 +1228,27 @@ mod mismatch_tests {
     /// of the diff applies.
     #[test]
     fn a_delete_of_a_row_the_table_lacks_is_described_and_the_rest_applies() {
-        let mut table: TableCache<u32> = TableCache::new(None);
+        let mut table: TableCache<u32> = TableCache::new(None, None);
         let mut mismatches = Vec::new();
-        table.apply_diff(&TableUpdate { inserts: vec![row(&[1], 1)], deletes: Vec::new() }, &mut mismatches);
+        table.apply_diff(
+            &TableUpdate {
+                inserts: vec![row(&[1], 1)],
+                deletes: Vec::new(),
+            },
+            &mut mismatches,
+        );
         assert!(mismatches.is_empty(), "{mismatches:?}");
 
-        let diff = TableUpdate { inserts: vec![row(&[3], 3)], deletes: vec![row(&[2], 2)] };
+        let diff = TableUpdate {
+            inserts: vec![row(&[3], 3)],
+            deletes: vec![row(&[2], 2)],
+        };
         let applied = table.apply_diff(&diff, &mut mismatches);
 
-        assert_eq!(mismatches, vec!["the server deleted a row the cache does not hold: 2".to_owned()]);
+        assert_eq!(
+            mismatches,
+            vec!["the server deleted a row the cache does not hold: 2".to_owned()]
+        );
         assert_eq!(applied.deletes().count(), 0, "a row the table lacks reads as no delete");
         assert_eq!(applied.inserts().copied().collect::<Vec<_>>(), vec![3]);
         assert_eq!(held(&table), vec![1, 3]);
@@ -903,15 +1258,24 @@ mod mismatch_tests {
     /// described, and the index then holds the inserted row.
     #[test]
     fn an_insert_under_a_unique_key_held_by_another_row_is_described() {
-        let mut table: TableCache<u32> = TableCache::new(None);
+        let mut table: TableCache<u32> = TableCache::new(None, None);
         table.add_unique_constraint::<u32>("id", |row| row);
         let mut mismatches = Vec::new();
-        table.apply_diff(&TableUpdate { inserts: vec![row(&[1, 0], 1)], deletes: Vec::new() }, &mut mismatches);
+        table.apply_diff(
+            &TableUpdate {
+                inserts: vec![row(&[1, 0], 1)],
+                deletes: Vec::new(),
+            },
+            &mut mismatches,
+        );
         assert!(mismatches.is_empty(), "{mismatches:?}");
 
         // The row's bytes changed under the same key in a transaction this
         // cache never received, so the update deletes bytes the cache lacks.
-        let diff = TableUpdate { inserts: vec![row(&[1, 2], 1)], deletes: vec![row(&[1, 1], 1)] };
+        let diff = TableUpdate {
+            inserts: vec![row(&[1, 2], 1)],
+            deletes: vec![row(&[1, 1], 1)],
+        };
         table.apply_diff(&diff, &mut mismatches);
 
         assert_eq!(
@@ -921,13 +1285,16 @@ mod mismatch_tests {
                 "the server inserted a row whose `id` the cache already holds under another row: 1".to_owned(),
             ]
         );
-        assert_eq!(table.find_by_unique_index("id", &1u32), Some(&1));
+        assert_eq!(table.find_by_unique_index("id", &1u32), Some(1));
     }
 
     /// A delete of a row the index does not hold is described.
     #[test]
     fn a_delete_the_index_lacks_is_described() {
-        let mut index = UniqueIndexImpl::<u32, u32> { rows: Default::default(), get_unique_col: |row| row };
+        let mut index = UniqueIndexImpl::<u32, u32> {
+            rows: Default::default(),
+            get_unique_col: |row| row,
+        };
         assert_eq!(index.add_row(Arc::new(4)), Ok(()));
         assert_eq!(index.remove_row(&5), Err("5".to_owned()));
         assert_eq!(index.remove_row(&4), Ok(()));
@@ -948,5 +1315,179 @@ mod mismatch_tests {
         );
         let long = "x".repeat(ABBREVIATED_CHARS + 10);
         assert_eq!(abbreviated(&long).chars().count(), ABBREVIATED_CHARS + 3);
+    }
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Default)]
+    struct Memory(BTreeMap<String, Vec<u8>>);
+
+    impl RowStore for Memory {
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.0.get(key).cloned()
+        }
+        fn put(&mut self, key: &str, value: &[u8]) {
+            self.0.insert(key.to_owned(), value.to_vec());
+        }
+        fn remove(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn each_after(&self, after: Option<&str>, each: &mut dyn FnMut(&str, &[u8]) -> bool) {
+            for (key, value) in self
+                .0
+                .iter()
+                .filter(|(key, _)| after.is_none_or(|after| key.as_str() > after))
+            {
+                if !each(key, value) {
+                    return;
+                }
+            }
+        }
+        fn snapshot(&self) -> Box<dyn RowStore> {
+            Box::new(self.clone())
+        }
+        fn held_bytes(&self) -> u64 {
+            self.0.values().map(|value| value.len() as u64).sum()
+        }
+    }
+
+    type Pair = (u32, String);
+
+    fn row(id: u32, text: &str) -> WithBsatn<Pair> {
+        let row = (id, text.to_owned());
+        WithBsatn {
+            bsatn: bsatn::to_vec(&row).unwrap().into(),
+            row,
+        }
+    }
+
+    fn table(store: Option<Box<dyn RowStore>>) -> TableCache<Pair> {
+        let mut table: TableCache<Pair> = TableCache::new(None, store);
+        table.add_unique_constraint::<u32>("id", |row| &row.0);
+        table
+    }
+
+    fn sorted<'r>(rows: impl Iterator<Item = &'r Pair>) -> Vec<Pair> {
+        let mut rows: Vec<_> = rows.cloned().collect();
+        rows.sort();
+        rows
+    }
+
+    /// A table in a store answers every update and every question as the same
+    /// table in memory does: inserts, updates, rows of overlapping queries, a
+    /// row that comes and goes in one update, and changes it cannot apply.
+    #[test]
+    fn rows_in_a_store_answer_as_rows_in_memory_do() {
+        let (mut held, mut stored) = (table(None), table(Some(Box::new(Memory::default()))));
+        assert!(stored.stored.is_some());
+        // The rows the server holds, so the updates are ones it could send.
+        let mut server: BTreeMap<u32, String> = BTreeMap::new();
+        for step in 0..600u32 {
+            let id = step.wrapping_mul(7_919) % 90;
+            let text = format!("version {step}");
+            let update = || match (step % 5, server.get(&id)) {
+                (0 | 1, Some(old)) => TableUpdate {
+                    inserts: vec![row(id, &text)],
+                    deletes: vec![row(id, old)],
+                },
+                (2, Some(old)) => TableUpdate {
+                    inserts: Vec::new(),
+                    deletes: vec![row(id, old)],
+                },
+                (3, Some(old)) => TableUpdate {
+                    inserts: vec![row(id, old)],
+                    deletes: vec![row(id, old)],
+                },
+                (_, Some(old)) if step % 100 == 99 => TableUpdate {
+                    inserts: Vec::new(),
+                    deletes: vec![row(id, &format!("{old}?"))],
+                },
+                (_, Some(old)) => TableUpdate {
+                    inserts: vec![row(id, old), row(id, old)],
+                    deletes: vec![row(id, old), row(id, old)],
+                },
+                (_, None) => TableUpdate {
+                    inserts: vec![row(id, &text)],
+                    deletes: Vec::new(),
+                },
+            };
+            let (left, right) = (update(), update());
+            let (mut wrong_left, mut wrong_right) = (Vec::new(), Vec::new());
+            let a = held.apply_diff(&left, &mut wrong_left);
+            let b = stored.apply_diff(&right, &mut wrong_right);
+            assert_eq!(sorted(a.inserts()), sorted(b.inserts()), "step {step}");
+            assert_eq!(sorted(a.deletes()), sorted(b.deletes()), "step {step}");
+            assert_eq!(wrong_left, wrong_right, "step {step}");
+            match (step % 5, server.contains_key(&id)) {
+                (0 | 1, _) | (_, false) => drop(server.insert(id, text.clone())),
+                (2, true) => drop(server.remove(&id)),
+                _ => {}
+            }
+            assert_eq!(held.len(), stored.len(), "step {step}");
+            assert_eq!(
+                held.find_by_unique_index("id", &id),
+                stored.find_by_unique_index("id", &id),
+                "step {step}"
+            );
+        }
+        let mut all: Vec<Pair> = stored.stored.as_ref().unwrap().rows().collect();
+        all.sort();
+        assert_eq!(all, server.into_iter().collect::<Vec<_>>());
+    }
+
+    /// A walk reads every row once however many pages they make, as the store
+    /// stood when it began.
+    #[test]
+    fn a_walk_reads_each_row_once_as_the_store_stood() {
+        for count in [
+            0,
+            1,
+            STORED_PAGE as u32 - 1,
+            STORED_PAGE as u32,
+            3 * STORED_PAGE as u32 + 7,
+        ] {
+            let mut table = table(Some(Box::new(Memory::default())));
+            table.apply_diff(
+                &TableUpdate {
+                    inserts: (0..count).map(|id| row(id, "kept")).collect(),
+                    deletes: Vec::new(),
+                },
+                &mut Vec::new(),
+            );
+            let rows = table.stored.as_ref().unwrap().rows();
+            table.apply_diff(
+                &TableUpdate {
+                    inserts: vec![row(count, "later")],
+                    deletes: Vec::new(),
+                },
+                &mut Vec::new(),
+            );
+            let mut ids: Vec<u32> = rows.map(|row| row.0).collect();
+            ids.sort();
+            assert_eq!(ids, (0..count).collect::<Vec<_>>());
+        }
+    }
+
+    /// A table with a second unique column keeps its rows in memory.
+    #[test]
+    fn a_table_with_two_unique_columns_stays_in_memory() {
+        let mut table = table(Some(Box::new(Memory::default())));
+        table.add_unique_constraint::<String>("text", |row| &row.1);
+        assert!(table.stored.is_none());
+        table.apply_diff(
+            &TableUpdate {
+                inserts: vec![row(1, "one")],
+                deletes: Vec::new(),
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            table.find_by_unique_index("text", &"one".to_owned()),
+            Some((1, "one".to_owned()))
+        );
     }
 }
