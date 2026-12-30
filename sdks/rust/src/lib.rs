@@ -15,6 +15,7 @@ mod client_cache;
 mod compression;
 mod db_connection;
 mod files;
+mod initial_rows;
 mod metrics;
 mod reconnect;
 mod spacetime_module;
