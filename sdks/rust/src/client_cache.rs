@@ -855,10 +855,11 @@ impl<M: SpacetimeModule> ClientCache<M> {
             .or_default()
             .entry(table_name)
             .or_insert_with(|| {
-                TableCache::new(
-                    self.extra_logging.clone(),
-                    ROW_STORE.get().and_then(|store_for| store_for(table_name)),
-                )
+                let store = ROW_STORE.get().and_then(|store_for| store_for(table_name));
+                if store.is_some() {
+                    crate::initial_rows::note_in_a_store(table_name);
+                }
+                TableCache::new(self.extra_logging.clone(), store)
             })
     }
 

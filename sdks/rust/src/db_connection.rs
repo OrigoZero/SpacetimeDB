@@ -42,7 +42,7 @@ use futures::{
 
 #[cfg(feature = "browser")]
 use futures::{pin_mut, FutureExt};
-use futures_channel::mpsc;
+use futures_channel::{mpsc, oneshot};
 use http::Uri;
 use spacetimedb_client_api_messages::websocket::{self as ws, common::QuerySetId};
 use spacetimedb_lib::{bsatn, ser::Serialize, ConnectionId, Identity, Timestamp};
@@ -332,6 +332,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                 Ok(())
             }
 
+            ParsedMessage::InitialRows { rows, taken } => {
+                let mismatch = self.apply(rows, |_| Event::SubscribeApplied, false);
+                drop(taken);
+                self.end_on_mismatch(mismatch)
+            }
             ParsedMessage::SubscribeApplied {
                 query_set_id,
                 initial_update,
@@ -382,6 +387,18 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         update: M::DbUpdate,
         get_event: impl FnOnce(&mut DbContextImplInner<M>) -> Event<M::Reducer>,
     ) -> Option<CacheMismatch> {
+        self.apply(update, get_event, true)
+    }
+
+    /// [`Self::apply_update`] for an update of which more follows unless
+    /// `completes` is set: `on_transaction_applied` runs once, after its last
+    /// part.
+    fn apply(
+        &self,
+        update: M::DbUpdate,
+        get_event: impl FnOnce(&mut DbContextImplInner<M>) -> Event<M::Reducer>,
+        completes: bool,
+    ) -> Option<CacheMismatch> {
         // Lock the client cache in a restricted scope,
         // so that it will be unlocked when callbacks run.
         let (applied_diff, mismatch) = {
@@ -400,7 +417,7 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         let event = get_event(&mut inner);
         let row_event_ctx = self.make_event_ctx(event);
         applied_diff.invoke_row_callbacks(&row_event_ctx, &mut inner.db_callbacks);
-        if let Some(callback) = &mut inner.on_transaction_applied {
+        if completes && let Some(callback) = &mut inner.on_transaction_applied {
             callback(&row_event_ctx);
         }
         mismatch
@@ -1590,8 +1607,8 @@ but you must call one of them, or else the connection will never progress.
             .connect(self.token.as_deref(), connection_id_override)
             .await
             .map_err(|source| crate::Error::FailedToConnect {
-            source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
-        })?;
+                source: InternalError::new("Failed to initiate WebSocket connection").with_cause(source),
+            })?;
 
         let (raw_msg_recv, raw_msg_send) = ws_connection.spawn_message_loop();
         let parsed_recv_chan = spawn_parse_loop::<M>(raw_msg_recv, extra_logging.clone());
@@ -1636,10 +1653,7 @@ but you must call one of them, or else the connection will never progress.
     /// Consumers can accumulate row changes in their table callbacks and
     /// publish that complete batch here. Registering callbacks or invoking
     /// reducers from this callback uses the normal deferred SDK mutations.
-    pub fn on_transaction_applied(
-        mut self,
-        callback: impl FnMut(&M::EventContext) + Send + 'static,
-    ) -> Self {
+    pub fn on_transaction_applied(mut self, callback: impl FnMut(&M::EventContext) + Send + 'static) -> Self {
         self.on_transaction_applied = Some(Box::new(callback));
         self
     }
@@ -1957,6 +1971,14 @@ pub async fn get_lock_async<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_,
 pub(crate) enum ParsedMessage<M: SpacetimeModule> {
     TransactionUpdate(M::DbUpdate),
     IdentityToken(Identity, Box<str>, ConnectionId),
+    /// Some of the rows a subscription is answered with
+    /// ([`crate::initial_rows`]), ahead of its [`Self::SubscribeApplied`].
+    InitialRows {
+        rows: M::DbUpdate,
+        /// Dropped with the message, once its rows are applied or the
+        /// connection has ended: the next part is unpacked then.
+        taken: oneshot::Sender<()>,
+    },
     SubscribeApplied {
         query_set_id: QuerySetId,
         initial_update: M::DbUpdate,
@@ -2109,9 +2131,25 @@ async fn parse_loop<M: SpacetimeModule>(
                 ParsedMessage::Error(InternalError::new("Unexpected one-off query response").into())
             }
             ws::v2::ServerMessage::SubscribeApplied(subscribe_applied) => {
-                let db_update = subscribe_applied.rows;
+                let (in_parts, db_update) = crate::initial_rows::split(subscribe_applied.rows);
                 let query_set_id = subscribe_applied.query_set_id;
-                match M::DbUpdate::parse_initial_rows(db_update) {
+                let mut refused = None;
+                for part in in_parts.into_iter().flat_map(crate::initial_rows::parts) {
+                    match M::DbUpdate::parse_initial_rows(part) {
+                        Ok(rows) => {
+                            let (taken, processed) = oneshot::channel();
+                            if send.unbounded_send(ParsedMessage::InitialRows { rows, taken }).is_err() {
+                                return;
+                            }
+                            let _ = processed.await;
+                        }
+                        Err(e) => {
+                            refused = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match refused.map_or_else(|| M::DbUpdate::parse_initial_rows(db_update), Err) {
                     Err(e) => ParsedMessage::Error(
                         InternalError::failed_parse("DbUpdate", "SubscribeApplied")
                             .with_cause(e)
@@ -2332,11 +2370,7 @@ struct ConnectionConfig {
 impl ConnectionConfig {
     /// Open a WebSocket to the database as `token`'s identity, giving up
     /// after [`Self::connect_timeout`].
-    async fn connect(
-        &self,
-        token: Option<&str>,
-        connection_id: Option<ConnectionId>,
-    ) -> Result<WsConnection, WsError> {
+    async fn connect(&self, token: Option<&str>, connection_id: Option<ConnectionId>) -> Result<WsConnection, WsError> {
         let connect = WsConnection::connect(
             self.uri.clone(),
             &self.database_name,
