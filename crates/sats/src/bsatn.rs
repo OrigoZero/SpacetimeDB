@@ -1,10 +1,10 @@
 use core::mem::MaybeUninit;
 
 use crate::buffer::{BufReader, BufWriter, CountWriter};
-use crate::de::{BasicSmallVecVisitor, Deserialize, DeserializeSeed, Deserializer as _};
+use crate::de::{BasicSmallVecVisitor, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer as _};
 use crate::ser::Serialize;
 use crate::{ProductValue, Typespace, WithTypespace};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ser::BsatnError;
 use smallvec::SmallVec;
 
@@ -57,6 +57,38 @@ where
     WithTypespace<'a, S>: DeserializeSeed<'de>,
 {
     crate::WithTypespace::empty(ty).deserialize(Deserializer::new(bytes))
+}
+
+std::thread_local! {
+    /// The message [`from_shared`] is reading on this thread.
+    static SHARED: std::cell::RefCell<Option<Bytes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Deserialize a `T` from `message` as [`from_slice`] does, a [`Bytes`] in it
+/// that makes up at least half of the message a view of it in place of a copy.
+///
+/// A view keeps the whole message in memory, so a shorter part is copied: what a
+/// value holds stays within twice its own length.
+pub fn from_shared<T: DeserializeOwned>(message: &Bytes) -> Result<T, DecodeError> {
+    struct Before(Option<Bytes>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            SHARED.set(self.0.take());
+        }
+    }
+    let _before = Before(SHARED.replace(Some(message.clone())));
+    from_slice(message)
+}
+
+/// `slice` as a view of the message [`from_shared`] is reading, when it lies in
+/// one and is at least half as long.
+pub(crate) fn view_of_shared(slice: &[u8]) -> Option<Bytes> {
+    SHARED.with_borrow(|shared| {
+        let message = shared.as_ref()?;
+        let (whole, part) = (message.as_ptr_range(), slice.as_ptr_range());
+        let within = whole.start <= part.start && part.end <= whole.end;
+        (within && slice.len() >= message.len() / 2 && !slice.is_empty()).then(|| message.slice_ref(slice))
+    })
 }
 
 macro_rules! codec_funcs {
@@ -228,12 +260,31 @@ pub const fn assert_is_primitive_type<T: IsPrimitiveType>() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{to_vec, DecodeError, Deserializer};
+    use super::{from_shared, from_slice, to_vec, view_of_shared, DecodeError, Deserializer};
     use crate::de::DeserializeSeed;
     use crate::proptest::{generate_algebraic_type, generate_typed_value};
     use crate::{meta_type::MetaType, AlgebraicType, AlgebraicValue, WithTypespace};
+    use bytes::Bytes;
     use proptest::prelude::*;
     use proptest::{collection::vec, proptest};
+
+    /// What makes up most of a message lent to its reader is a view of it, and
+    /// the shorter parts, which would keep all of it, are copies. A message read
+    /// from a slice, and one read after it, lend nothing.
+    #[test]
+    fn the_long_part_of_a_shared_message_is_a_view_of_it() {
+        let value = vec![Bytes::from(vec![7u8; 10_000]), Bytes::from(vec![3u8; 20]), Bytes::new()];
+        let message = Bytes::from(to_vec(&value).unwrap());
+        let lies_in = |part: &Bytes| message.as_ptr_range().contains(&part.as_ptr());
+        let read: Vec<Bytes> = from_shared(&message).unwrap();
+        assert_eq!(read, value);
+        assert_eq!(read.iter().map(lies_in).collect::<Vec<_>>(), [true, false, false]);
+        let copied: Vec<Bytes> = from_slice(&message).unwrap();
+        assert_eq!(copied, value);
+        assert!(!copied.iter().any(lies_in));
+        assert!(from_shared::<Vec<Bytes>>(&message.slice(..message.len() - 1)).is_err(), "a cut message does not read");
+        assert!(view_of_shared(&message).is_none(), "no message is lent between two reads");
+    }
 
     #[test]
     fn type_to_binary_equivalent() {

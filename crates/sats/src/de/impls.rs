@@ -1058,12 +1058,31 @@ impl_deserialize!(
 #[cfg(feature = "blake3")]
 impl_deserialize!([] blake3::Hash, de => <[u8; blake3::OUT_LEN]>::deserialize(de).map(blake3::Hash::from_bytes));
 
-// TODO(perf): integrate Bytes with Deserializer to reduce copying
 impl_deserialize!(
     [] bytes::Bytes,
-    de => <Vec<u8>>::deserialize(de).map(Into::into),
+    de => de.deserialize_bytes(BytesVisitor),
     de => <&[u8]>::validate(de)
 );
+
+/// Takes the bytes as a view of the message being read, where one is read that
+/// lends them ([`crate::bsatn::from_shared`]), else as a copy.
+struct BytesVisitor;
+
+impl<'de> SliceVisitor<'de, [u8]> for BytesVisitor {
+    type Output = bytes::Bytes;
+
+    fn visit<E: Error>(self, slice: &[u8]) -> Result<Self::Output, E> {
+        Ok(bytes::Bytes::copy_from_slice(slice))
+    }
+
+    fn visit_owned<E: Error>(self, buf: Vec<u8>) -> Result<Self::Output, E> {
+        Ok(buf.into())
+    }
+
+    fn visit_borrowed<E: Error>(self, slice: &'de [u8]) -> Result<Self::Output, E> {
+        Ok(crate::bsatn::view_of_shared(slice).unwrap_or_else(|| bytes::Bytes::copy_from_slice(slice)))
+    }
+}
 
 #[cfg(feature = "bytestring")]
 impl_deserialize!(

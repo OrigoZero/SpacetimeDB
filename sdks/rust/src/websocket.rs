@@ -38,7 +38,7 @@ use tokio_tungstenite::{
 #[cfg(feature = "browser")]
 use tokio_tungstenite_wasm::{Message as WebSocketMessage, WebSocketStream};
 
-use crate::compression::decompress_server_message;
+use crate::compression::{decompress_server_message, Unpacked};
 #[cfg(not(feature = "browser"))]
 use crate::db_connection::debug_log;
 use crate::metrics::{client_message_kind, server_message_kind, TrafficMetrics};
@@ -607,8 +607,11 @@ impl WsConnection {
     }
 
     pub(crate) fn parse_response(bytes: &[u8]) -> Result<ws::v2::ServerMessage, WsError> {
-        let bytes = &*decompress_server_message(bytes)?;
-        bsatn::from_slice(bytes).map_err(|source| WsError::DeserializeMessage { source })
+        match decompress_server_message(bytes)? {
+            Unpacked::AsSent(bytes) => bsatn::from_slice(bytes),
+            Unpacked::Out(bytes) => bsatn::from_shared(&bytes),
+        }
+        .map_err(|source| WsError::DeserializeMessage { source })
     }
 
     /// Decode one binary frame into its server message, or why it did not decode.
